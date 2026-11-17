@@ -407,6 +407,8 @@ def _enter_autocast(*vals):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             mode = _UnmanagedAutocast(*vals)
+        # Enter without recording: __enter__ would record a second node with the
+        # resolved arguments. The node is recorded below with the original ones.
         with torch._C.DisableTorchFunction():
             mode.__enter__()
         pre_dispatch_mode.entered_autocasts.append(mode)
@@ -429,9 +431,8 @@ def _exit_autocast(mode):
         if not entered or entered[-1] is not mode:
             raise AssertionError("_exit_autocast must exit the latest _enter_autocast")
         entered.pop()
-        with torch._C.DisableTorchFunction():
-            mode.__exit__(None, None, None)
-        pre_dispatch_mode.__torch_function__(torch.amp._exit_autocast, (), ())
+        # __exit__ also records the _exit_autocast node.
+        mode.__exit__(None, None, None)
         return
     if torch._C._is_torch_function_mode_enabled():
         return torch.overrides.handle_torch_function(torch.amp._exit_autocast, [], mode)

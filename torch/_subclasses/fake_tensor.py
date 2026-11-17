@@ -2841,6 +2841,17 @@ class FakeTensorMode(TorchDispatchMode):
             # whether we're tracing or not.
             is_tracing,
         ]
+        if isinstance(func, torch._ops.HigherOrderOperator):
+            # A higher order op can run its subgraph's ops through autocast again,
+            # so its outputs depend on the autocast state. The dtype counts even
+            # when autocast is off: a torch.autocast(device) inside the subgraph
+            # picks it up. Other ops run here with the autocast keys excluded.
+            autocast_state = tuple(
+                (torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
+                for device in torch._C._autocast_supported_devices()
+            )
+            # pyrefly: ignore [bad-argument-type]
+            key_values.append(autocast_state)
         if state.known_symbols:
             # If there are symbols then include the epoch - this is really more
             # of a Shape env var which lives on the FakeTensorMode.

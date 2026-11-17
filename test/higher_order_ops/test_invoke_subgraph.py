@@ -5673,6 +5673,48 @@ class GraphModule(torch.nn.Module):
         ep = torch.export.export(M(), (x, y), strict=self.strict)
         self.assertEqual(ep.module()(x, y), M()(x, y))
 
+    def test_autocast_around_one_call(self):
+        @nested_compile_region
+        def gn(x):
+            return x.mm(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    a = gn(x)
+                return a, gn(x)
+
+        x = torch.randn(4, 4)
+        ep = torch.export.export(M(), (x,), strict=self.strict)
+        # The call after the autocast block must not reuse the bfloat16 result
+        # of the call inside it.
+        self.assertEqual(
+            [out.meta["val"].dtype for out in ep.graph.output_node().args[0]],
+            [torch.bfloat16, torch.float32],
+        )
+        self.assertEqual(ep.module()(x), M()(x))
+
+    def test_autocast_dtype_while_disabled(self):
+        # The bare autocast takes its dtype from the outer one, even a disabled one.
+        @nested_compile_region
+        def gn(x):
+            with torch.autocast("cpu"):
+                return x.mm(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                with torch.autocast("cpu", dtype=torch.float16, enabled=False):
+                    a = gn(x)
+                return a, gn(x)
+
+        x = torch.randn(4, 4)
+        ep = torch.export.export(M(), (x,), strict=self.strict)
+        self.assertEqual(
+            [out.meta["val"].dtype for out in ep.graph.output_node().args[0]],
+            [torch.float16, torch.bfloat16],
+        )
+        self.assertEqual(ep.module()(x), M()(x))
+
 
 class NegativeTesting(TestCase):
     hw_classification = HardwareClassification.GENERIC
