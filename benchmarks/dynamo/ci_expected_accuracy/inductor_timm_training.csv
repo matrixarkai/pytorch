@@ -34,7 +34,7 @@ inception_v3,pass,6,412,0
 
 
 
-mobilenetv2_100,pass_due_to_skip,7,699,0
+mobilenetv2_100,pass_due_to_skip,0,699,0
 
 
 
@@ -58,7 +58,7 @@ swin_base_patch4_window7_224,pass,7,2446,0
 
 
 
-tf_efficientnet_b0,pass,6,297,0
+tf_efficientnet_b0,pass,0,297,0
 
 
 
