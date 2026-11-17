@@ -366,7 +366,9 @@ def load(
     This is not a safety guarantee: as the warning above says, load unpickles
     data, and other parts of the file, such as the specs of the program's
     inputs and outputs or the inputs of other higher order ops, can import
-    modules too.
+    modules too. A program can also import a module when it runs: a node that
+    calls the helper for custom autograd functions directly, in a form that
+    export does not write, imports the module that the file names for it.
 
     Args:
         f (str | os.PathLike[str] | IO[bytes]): A file-like object (has to
