@@ -378,11 +378,17 @@ def _pre_dispatch_mode():
 
 
 def _current_pre_dispatch_mode():
-    # Modes above the pre-dispatch mode, such as the one that records torch_fn
-    # metadata, see _enter_autocast and _exit_autocast first and then call
-    # them again.
-    mode = _pre_dispatch_mode()
-    return mode if mode is torch.overrides._get_current_function_mode() else None
+    # Act only when the pre-dispatch mode is on top. Modes pushed after it, such
+    # as the one that records torch_fn metadata, see the call first and call it
+    # again with themselves popped.
+    if not torch._C._is_torch_function_mode_enabled():
+        return None
+    mode = torch.overrides._get_current_function_mode()
+    if isinstance(
+        mode, torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode
+    ):
+        return mode
+    return None
 
 
 # These functions aren't meant for public usage.
@@ -396,7 +402,11 @@ def _enter_autocast(*vals):
     # state from the start of tracing.
     pre_dispatch_mode = _current_pre_dispatch_mode()
     if pre_dispatch_mode is not None:
-        mode = _UnmanagedAutocast(*vals)
+        # Dynamo already created the user's autocast from these arguments and
+        # showed its warnings, so do not show them again.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mode = _UnmanagedAutocast(*vals)
         with torch._C.DisableTorchFunction():
             mode.__enter__()
         pre_dispatch_mode.entered_autocasts.append(mode)

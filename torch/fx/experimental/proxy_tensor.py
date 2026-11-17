@@ -2136,11 +2136,15 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
         self.enter_autocast_nodes: list[torch.fx.Node] = []
         # Autocasts that torch.amp._enter_autocast entered while tracing a
         # Dynamo graph, for example in strict export or a control flow branch.
-        # Each _exit_autocast must exit the latest one.
+        # Each _exit_autocast must exit the latest one. Whoever traces with this
+        # mode must call exit_entered_autocasts when tracing ends, as
+        # _MakefxTracer._trace_inner does.
         self.entered_autocasts: list[torch.amp.autocast_mode.autocast] = []
 
     def exit_entered_autocasts(
-        self, start_state: dict[str, tuple[bool, torch.dtype]]
+        self,
+        start_cache_enabled: bool,
+        start_state: dict[str, tuple[bool, torch.dtype]],
     ) -> None:
         # A Dynamo graph, as traced in strict export or a control flow branch,
         # has no finally block, so an error inside an autocast block would
@@ -2157,6 +2161,7 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
         for device, (enabled, dtype) in start_state.items():
             torch.set_autocast_enabled(device, enabled)
             torch.set_autocast_dtype(device, dtype)
+        torch.set_autocast_cache_enabled(start_cache_enabled)
 
     def __torch_function__(
         self,
@@ -3402,6 +3407,7 @@ class _MakefxTracer:
             if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
                 stack.callback(
                     self.proxy_function_mode.exit_entered_autocasts,
+                    torch.is_autocast_cache_enabled(),
                     {
                         device: (
                             torch.is_autocast_enabled(device),
