@@ -25,6 +25,7 @@ from torch.optim import (
     Adamax,
     AdamW,
     ASGD,
+    Echelon,
     NAdam,
     RAdam,
     RMSprop,
@@ -435,12 +436,13 @@ def check_optim(
     self.assertEqual(list(params_eager), list(params_compiled), atol=atol, rtol=rtol)
 
     for p_eager, p_compiled in zip(params_eager, params_compiled):
-        self.assertEqual(
-            state_eager[p_eager],
-            state_compiled[p_compiled],
-            atol=atol,
-            rtol=rtol,
-        )
+        state_e, state_c = state_eager[p_eager], state_compiled[p_compiled]
+        if optim_cls is Echelon:
+            # The rank-1 gradients here leave the subspace_frame columns outside the
+            # gradient's range as an arbitrary orthonormal completion.
+            state_e = {k: v for k, v in state_e.items() if k != "subspace_frame"}
+            state_c = {k: v for k, v in state_c.items() if k != "subspace_frame"}
+        self.assertEqual(state_e, state_c, atol=atol, rtol=rtol)
 
 
 def make_test(

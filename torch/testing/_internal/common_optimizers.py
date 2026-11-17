@@ -19,6 +19,7 @@ from torch.optim import (
     Adamax,
     AdamW,
     ASGD,
+    Echelon,
     LBFGS,
     Muon,
     NAdam,
@@ -896,6 +897,100 @@ def optim_inputs_func_lbfgs(device, dtype=None):
 
 def optim_error_inputs_func_lbfgs(device, dtype):
     error_inputs = get_error_inputs_for_all_optims(device, dtype)
+    return error_inputs
+
+
+def optim_inputs_func_echelon(device, dtype=None):
+    return [
+        OptimizerInput(
+            params=None, kwargs={}, desc="default (full-rank fallback on small weights)"
+        ),
+        OptimizerInput(
+            params=None, kwargs={"lr": 0.01, "rank": 2}, desc="low-rank non-default lr"
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"lr": torch.tensor(0.001), "rank": 1},
+            desc="rank-1 Tensor lr",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"weight_decay": 0.2, "rank": 2},
+            desc="low-rank non-default weight_decay",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"momentum": 0.8, "nesterov": False, "rank": 1},
+            desc="rank-1 momentum without nesterov",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"rank": 1, "tau_iters": 3, "margin": 1.1},
+            desc="rank-1 custom tail settings",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"adjust_lr_fn": "match_rms_adamw", "rank": 2},
+            desc="match_rms_adamw lr adjustment",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"adjust_lr_fn": "spectral_unclamped", "rank": 2},
+            desc="spectral_unclamped lr adjustment",
+        ),
+    ]
+
+
+def optim_error_inputs_func_echelon(device, dtype):
+    error_inputs = get_error_inputs_for_all_optims(device, dtype)
+    complex_param = torch.rand(2, 3, device=device, dtype=torch.complex64)
+    complex_param.grad = torch.rand_like(complex_param)
+    non_2d_param = torch.rand(2, 3, 4, device=device, dtype=dtype)
+    non_2d_param.grad = torch.rand_like(non_2d_param)
+    param = torch.rand(2, 3, device=device, dtype=dtype)
+    param.grad = torch.rand_like(param)
+    error_inputs += [
+        ErrorOptimizerInput(
+            OptimizerInput(
+                params=[non_2d_param],
+                kwargs=dict(),
+                desc="only support 2D parameters",
+            ),
+            error_type=ValueError,
+            error_regex="Echelon only supports 2D parameters",
+            error_on=OptimizerErrorEnum.CONSTRUCTION_ERROR,
+        ),
+        ErrorOptimizerInput(
+            OptimizerInput(
+                params=[param],
+                kwargs={"rank": 0},
+                desc="invalid rank",
+            ),
+            error_type=ValueError,
+            error_regex="rank must be an integer >= 1",
+            error_on=OptimizerErrorEnum.CONSTRUCTION_ERROR,
+        ),
+        ErrorOptimizerInput(
+            OptimizerInput(
+                params=[param],
+                kwargs={"adjust_lr_fn": "arbitrary"},
+                desc="unsupported adjust_lr_fn",
+            ),
+            error_type=ValueError,
+            error_regex="Adjust learning rate function arbitrary is not supported",
+            error_on=OptimizerErrorEnum.CONSTRUCTION_ERROR,
+        ),
+        ErrorOptimizerInput(
+            OptimizerInput(
+                params=[complex_param],
+                kwargs=dict(),
+                desc="does not support complex parameters",
+            ),
+            error_type=RuntimeError,
+            error_regex="Echelon does not support complex parameters",
+            error_on=OptimizerErrorEnum.STEP_ERROR,
+        ),
+    ]
     return error_inputs
 
 
@@ -1993,6 +2088,30 @@ optim_db: list[OptimizerInfo] = [
                 and kwargs["use_closure"],
             ),
         ),
+    ),
+    OptimizerInfo(
+        Echelon,
+        optim_inputs_func=optim_inputs_func_echelon,
+        optim_error_inputs_func=optim_error_inputs_func_echelon,
+        supported_impls=(),
+        not_og_supported_flags=(),
+        supports_complex=False,
+        decorators=(
+            DecorateInfo(
+                toleranceOverride({torch.float32: tol(atol=2e-5, rtol=1.3e-6)}),
+                "TestOptimRenewed",
+                "test_state_dict_cross_device",
+                device_type="xpu",
+            ),
+            # Compiled vs eager QR/matmul order on rank-1 test inputs (`Linear(10, 10)` with ones input)
+            # shifts roundoff tails up to ~O(eps_fp32 / tau_floor).
+            DecorateInfo(
+                toleranceOverride({torch.float32: tol(atol=2e-3, rtol=2e-2)}),
+                "CompiledOptimizerParityTests",
+                "test_correctness",
+            ),
+        ),
+        skips=(),
     ),
     OptimizerInfo(
         Muon,

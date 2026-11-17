@@ -238,7 +238,8 @@ class TestOptimRenewed(TestCase):
                     )
                 input = torch.randn(5, device=device, dtype=dtype)
 
-                params = [weight, bias] if optim_cls.__name__ != "Muon" else [weight]
+                is_2d_only = optim_cls.__name__ in ("Muon", "Echelon")
+                params = [weight] if is_2d_only else [weight, bias]
                 optimizer = optim_cls(params, **optim_input.kwargs)
                 schedulers = [
                     s(optimizer)
@@ -253,11 +254,7 @@ class TestOptimRenewed(TestCase):
 
                 def closure():
                     optimizer.zero_grad()
-                    wo = (
-                        weight.mv(input)
-                        if optim_cls.__name__ == "Muon"
-                        else weight.mv(input) + bias
-                    )
+                    wo = weight.mv(input) if is_2d_only else weight.mv(input) + bias
                     loss = wo.pow(2).sum()
                     if lbfgs_maximize:
                         loss = -loss
@@ -311,7 +308,8 @@ class TestOptimRenewed(TestCase):
                 bias = Parameter(torch.randn((10), device=devices[1], dtype=dtype))
                 inpt = torch.randn(5, device=devices[0], dtype=dtype)
 
-                params = [weight, bias] if optim_cls.__name__ != "Muon" else [weight]
+                is_2d_only = optim_cls.__name__ in ("Muon", "Echelon")
+                params = [weight] if is_2d_only else [weight, bias]
                 optimizer = optim_cls(params, **optim_input.kwargs)
                 schedulers = [
                     s(optimizer)
@@ -322,7 +320,7 @@ class TestOptimRenewed(TestCase):
                     optimizer.zero_grad()
                     wo = (
                         weight.mv(inpt).to(devices[1])
-                        if optim_cls.__name__ == "Muon"
+                        if is_2d_only
                         else weight.mv(inpt).to(devices[1]) + bias
                     )
                     loss = wo.pow(2).sum()
@@ -412,7 +410,8 @@ class TestOptimRenewed(TestCase):
             if "lr" in kwargs:
                 del kwargs["lr"]
 
-            params = [weight, bias] if optim_cls.__name__ != "Muon" else [weight]
+            is_2d_only = optim_cls.__name__ in ("Muon", "Echelon")
+            params = [weight] if is_2d_only else [weight, bias]
             kwargs["lr"] = 1.0 if optim_info.step_requires_closure else 1e-3
             optimizer_r = optim_cls(params, **kwargs)
 
@@ -420,9 +419,7 @@ class TestOptimRenewed(TestCase):
                 kwargs["lr"] = (
                     torch.tensor(kwargs["lr"]).reshape([1] * num_dim).to(lr_device)
                 )
-                params_c = [weight_c, bias_c]
-                if optim_cls.__name__ == "Muon":
-                    params_c = [weight_c]
+                params_c = [weight_c] if is_2d_only else [weight_c, bias_c]
                 optimizer = optim_cls(params_c, **kwargs)
             except ValueError as e:
                 self.assertRegex(str(e), ".*lr as a Tensor is not supported.*")
@@ -434,7 +431,7 @@ class TestOptimRenewed(TestCase):
 
             def closure(optim, w, b, i):
                 optim.zero_grad()
-                wo = w.mv(i) if optim_cls.__name__ == "Muon" else w.mv(i) + b
+                wo = w.mv(i) if is_2d_only else w.mv(i) + b
                 loss = wo.pow(2).sum()
                 if lbfgs_maximize:
                     loss = -loss
@@ -461,7 +458,7 @@ class TestOptimRenewed(TestCase):
                     optimizer.step()
 
                 self.assertEqual(weight, weight_c)
-                if optim_cls.__name__ != "Muon":
+                if not is_2d_only:
                     self.assertEqual(bias, bias_c)
 
     @parametrize("with_lrsched", [True, False])
@@ -1503,7 +1500,8 @@ class TestOptimRenewed(TestCase):
             irrelevant = Parameter(torch.randn((2, 2), device=device, dtype=dtype))
             irrelevant_clone = irrelevant.clone()
             input = torch.randn(5, device=device, dtype=dtype)
-            params = [weight, bias] if optim_cls.__name__ != "Muon" else [weight]
+            is_2d_only = optim_cls.__name__ in ("Muon", "Echelon")
+            params = [weight] if is_2d_only else [weight, bias]
             optimizer = optim_cls(
                 [
                     dict(params=params, **optim_input.kwargs),
@@ -1512,20 +1510,12 @@ class TestOptimRenewed(TestCase):
                 **outer_kwargs,
             )
 
-            wo = (
-                weight.mv(input)
-                if optim_cls.__name__ == "Muon"
-                else weight.mv(input) + bias
-            )
+            wo = weight.mv(input) if is_2d_only else weight.mv(input) + bias
             loss = wo.pow(2).sum()
             initial_value = loss.item()
             for _ in range(20):
                 optimizer.zero_grad()
-                wo = (
-                    weight.mv(input)
-                    if optim_cls.__name__ == "Muon"
-                    else weight.mv(input) + bias
-                )
+                wo = weight.mv(input) if is_2d_only else weight.mv(input) + bias
                 loss = wo.pow(2).sum()
                 loss.backward()
                 irrelevant.grad = torch.rand_like(irrelevant)
@@ -1582,9 +1572,9 @@ class TestOptimRenewed(TestCase):
             if kwargs.get("weight_decay", 0) != 0:
                 continue
 
-            # AdamW and Muon have a nonzero default weight_decay, which decays
+            # AdamW, Muon, and Echelon have a nonzero default weight_decay, which decays
             # params even with zero grads; override it so the step is a true no-op.
-            if optim_cls.__name__ in ("AdamW", "Muon"):
+            if optim_cls.__name__ in ("AdamW", "Muon", "Echelon"):
                 kwargs["weight_decay"] = 0
 
             param = torch.randn((5, 1), device=device, dtype=dtype, requires_grad=True)
@@ -1679,9 +1669,8 @@ class TestOptimRenewed(TestCase):
         )
         bias = Parameter(torch.randn(2, requires_grad=True, device=device, dtype=dtype))
         input = torch.randn(3, requires_grad=True, device=device, dtype=dtype)
-        params = [weight, bias]
-        if optim_cls.__name__ == "Muon":
-            params = [weight]
+        is_2d_only = optim_cls.__name__ in ("Muon", "Echelon")
+        params = [weight] if is_2d_only else [weight, bias]
 
         def make_named_param(param, is_named):
             if not is_named:
@@ -1696,7 +1685,7 @@ class TestOptimRenewed(TestCase):
 
         def fwd_bwd(optim, w, b, i):
             optim.zero_grad()
-            wo = w.mv(i) if optim_cls.__name__ == "Muon" else w.mv(i) + b
+            wo = w.mv(i) if is_2d_only else w.mv(i) + b
             loss = wo.pow(2).sum()
             loss.backward()
             if optim_info.only_supports_sparse_grads:
@@ -1723,9 +1712,7 @@ class TestOptimRenewed(TestCase):
             with torch.no_grad():
                 weight_c = Parameter(weight.clone())
                 bias_c = Parameter(bias.clone())
-            params_c_list = (
-                [weight_c, bias_c] if optim_cls.__name__ != "Muon" else [weight_c]
-            )
+            params_c_list = [weight_c] if is_2d_only else [weight_c, bias_c]
             params_c = make_named_param(params_c_list, is_named=is_named_optim1)
             optimizer_c = optim_cls(params_c, **optim_input.kwargs)
             closure_c = functools.partial(fwd_bwd, optimizer_c, weight_c, bias_c, input)
@@ -1745,7 +1732,7 @@ class TestOptimRenewed(TestCase):
                     optimizer_c.step()
 
                 self.assertEqual(weight, weight_c)
-                if optim_cls.__name__ != "Muon":
+                if not is_2d_only:
                     self.assertEqual(bias, bias_c)
 
             # Make sure state dict is deterministic with equal (not identical) parameters
@@ -1930,8 +1917,8 @@ class TestOptimRenewed(TestCase):
         )
 
         def _get_model_and_input_tensor(device, dtype, optim_cls):
-            if optim_cls.__name__ == "Muon":
-                # Muon only accepts 2D parameter.
+            if optim_cls.__name__ in ("Muon", "Echelon"):
+                # Muon and Echelon only accept 2D parameters.
                 model = torch.nn.Linear(10, 4, bias=False)
                 input = torch.rand(10, device=device, dtype=dtype)
             else:
@@ -1995,8 +1982,8 @@ class TestOptimRenewed(TestCase):
         )
 
         def _get_model_and_input_tensor(device, dtype, optim_cls):
-            if optim_cls.__name__ == "Muon":
-                # Muon only accepts 2D parameter.
+            if optim_cls.__name__ in ("Muon", "Echelon"):
+                # Muon and Echelon only accept 2D parameters.
                 model = torch.nn.Linear(10, 4, bias=False)
                 input = torch.rand(10, device=device, dtype=dtype)
             else:
@@ -2071,7 +2058,8 @@ class TestOptimRenewed(TestCase):
         )
         bias = Parameter(torch.randn(2, requires_grad=True, device=device, dtype=dtype))
         input = torch.randn(3, requires_grad=True, device=device, dtype=dtype)
-        params = [weight, bias] if optim_cls.__name__ != "Muon" else [weight]
+        is_2d_only = optim_cls.__name__ in ("Muon", "Echelon")
+        params = [weight] if is_2d_only else [weight, bias]
 
         def make_named_param(param, is_named):
             if not is_named:
@@ -2080,7 +2068,7 @@ class TestOptimRenewed(TestCase):
 
         def fwd_bwd(optim, w, b, i):
             optim.zero_grad()
-            wo = w.mv(i) if optim_cls.__name__ == "Muon" else w.mv(i) + b
+            wo = w.mv(i) if is_2d_only else w.mv(i) + b
             loss = wo.pow(2).sum()
             loss.backward()
             if optim_info.only_supports_sparse_grads:
@@ -2975,6 +2963,273 @@ class TestOptimRenewed(TestCase):
             optimizer.state[param]["momentum_buffer"],
             expected,
         )
+
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize("nesterov", [False, True])
+    def test_echelon_orthogonalization_does_not_alias_momentum_buffer(
+        self, device, dtype, nesterov
+    ):
+        momentum = 0.9
+        param = Parameter(torch.zeros(8, 5, device=device, dtype=dtype))
+        param.grad = torch.ones_like(param)
+        optimizer = torch.optim.Echelon(
+            [param],
+            lr=0,
+            weight_decay=0,
+            momentum=momentum,
+            nesterov=nesterov,
+            rank=2,
+        )
+        expected = torch.zeros_like(param)
+        expected.lerp_(param.grad, 1 - momentum)
+        optimizer.step()
+        self.assertEqual(
+            optimizer.state[param]["momentum_buffer"],
+            expected,
+        )
+
+    @dtypes(torch.float32)
+    def test_echelon_exact_frame_matches_spectral_clip(self, device, dtype):
+        # Independent scalar quintic recurrence p_{k+1}(x) = a*x + b*x^3 + c*x^5
+        ns_coeffs = (3.4445, -4.7750, 2.0315)
+
+        def scalar_ns5(val: float) -> float:
+            a, b, c = ns_coeffs
+            for _ in range(5):
+                val = a * val + b * (val**3) + c * (val**5)
+            return val
+
+        # Diagonal spectrum [4.0, 2.0, 0.5, 0.2] with exact top-2 frame U = [e_1, e_2], z = e_3
+        sig = torch.tensor([4.0, 2.0, 0.5, 0.2], device=device, dtype=dtype)
+        g = torch.zeros(4, 6, device=device, dtype=dtype)
+        g[:, :4] = torch.diag(sig)
+        p = Parameter(torch.zeros_like(g))
+        buf = torch.zeros_like(g)
+        u = torch.eye(4, 2, device=device, dtype=dtype)
+        z = torch.zeros(6, 1, device=device, dtype=dtype)
+        z[2, 0] = 1.0
+
+        with torch.no_grad():
+            torch.optim.functional.echelon(
+                [p],
+                [g],
+                [buf],
+                [u],
+                [z],
+                lr=1.0,
+                weight_decay=0.0,
+                momentum=0.0,
+                nesterov=False,
+                rank=2,
+                tau_iters=2,
+                margin=1.05,
+                ns_coefficients=ns_coeffs,
+                ns_steps=5,
+                eps=1e-7,
+                adjust_lr_fn="original",
+                has_complex=False,
+            )
+
+        head_norm = (4.0**2 + 2.0**2) ** 0.5
+        expected_diag = torch.tensor(
+            [
+                -scalar_ns5(4.0 / head_norm),
+                -scalar_ns5(2.0 / head_norm),
+                -1.0 / 1.05,
+                -(0.2 / 0.5) / 1.05,
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        self.assertEqual(p[:, :4], torch.diag(expected_diag), atol=1e-5, rtol=1e-5)
+        self.assertEqual(
+            u.T @ u, torch.eye(2, device=device, dtype=dtype), atol=1e-5, rtol=1e-5
+        )
+
+    @dtypes(torch.float32)
+    def test_echelon_full_rank_and_sub_eps_consistency(self, device, dtype):
+        torch.manual_seed(0)
+        g = torch.randn(16, 32, device=device, dtype=dtype)
+        p_ech = Parameter(torch.zeros_like(g))
+        p_muon = Parameter(torch.zeros_like(g))
+        p_ech.grad = g.clone()
+        p_muon.grad = g.clone()
+        torch.optim.Echelon([p_ech], lr=0.02, weight_decay=0.0, rank=16).step()
+        torch.optim.Muon([p_muon], lr=0.02, weight_decay=0.0).step()
+        self.assertEqual(p_ech, p_muon, atol=1e-3, rtol=2e-2)
+
+        # Sub-eps momentum with empty true tail gives identical updates across low-rank and full-rank branches
+        g_sub = torch.diag(torch.tensor([2e-11, 0.0], device=device, dtype=dtype))
+        p_low = Parameter(torch.zeros_like(g_sub))
+        p_full = Parameter(torch.zeros_like(g_sub))
+        with torch.no_grad():
+            torch.optim.functional.echelon(
+                [p_low],
+                [g_sub],
+                [torch.zeros_like(g_sub)],
+                [torch.tensor([[1.0], [0.0]], device=device, dtype=dtype)],
+                [torch.tensor([[0.0], [1.0]], device=device, dtype=dtype)],
+                lr=1.0,
+                weight_decay=0.0,
+                momentum=0.0,
+                nesterov=False,
+                rank=1,
+                tau_iters=2,
+                margin=1.05,
+                ns_coefficients=(3.4445, -4.7750, 2.0315),
+                ns_steps=5,
+                eps=1e-7,
+                adjust_lr_fn="original",
+                has_complex=False,
+            )
+            torch.optim.functional.echelon(
+                [p_full],
+                [g_sub],
+                [torch.zeros_like(g_sub)],
+                [None],
+                [None],
+                lr=1.0,
+                weight_decay=0.0,
+                momentum=0.0,
+                nesterov=False,
+                rank=2,
+                tau_iters=2,
+                margin=1.05,
+                ns_coefficients=(3.4445, -4.7750, 2.0315),
+                ns_steps=5,
+                eps=1e-7,
+                adjust_lr_fn="original",
+                has_complex=False,
+            )
+        self.assertEqual(p_low, p_full, atol=1e-7, rtol=1e-5)
+
+    @dtypes(torch.float32)
+    def test_echelon_transpose_symmetry_and_functional_parity(self, device, dtype):
+        torch.manual_seed(1)
+        p_wide = Parameter(torch.zeros(12, 20, device=device, dtype=dtype))
+        p_tall = Parameter(torch.zeros(20, 12, device=device, dtype=dtype))
+        g_wide = torch.randn(12, 20, device=device, dtype=dtype)
+        p_wide.grad = g_wide.clone()
+        p_tall.grad = g_wide.T.clone()
+        opt_wide = torch.optim.Echelon(
+            [p_wide], lr=0.05, weight_decay=0.0, rank=3, adjust_lr_fn="match_rms_adamw"
+        )
+        opt_tall = torch.optim.Echelon(
+            [p_tall], lr=0.05, weight_decay=0.0, rank=3, adjust_lr_fn="match_rms_adamw"
+        )
+        opt_wide.step()
+        opt_tall.step()
+        self.assertEqual(p_tall, p_wide.T, atol=1e-5, rtol=1e-5)
+
+        # Functional API matches class step
+        p_fn = Parameter(p_wide.detach().clone())
+        buf_fn = opt_wide.state[p_wide]["momentum_buffer"].clone()
+        u_fn = opt_wide.state[p_wide]["subspace_frame"].clone()
+        z_fn = opt_wide.state[p_wide]["tail_vec"].clone()
+        g_next = torch.randn_like(p_wide)
+        p_wide.grad = g_next.clone()
+        opt_wide.step()
+        with torch.no_grad():
+            torch.optim.functional.echelon(
+                [p_fn],
+                [g_next.clone()],
+                [buf_fn],
+                [u_fn],
+                [z_fn],
+                lr=0.05,
+                weight_decay=0.0,
+                momentum=0.95,
+                nesterov=True,
+                rank=3,
+                tau_iters=2,
+                margin=1.05,
+                ns_coefficients=(3.4445, -4.7750, 2.0315),
+                ns_steps=5,
+                eps=1e-7,
+                adjust_lr_fn="match_rms_adamw",
+                has_complex=False,
+            )
+        self.assertEqual(p_fn, p_wide)
+
+    @dtypes(torch.float32)
+    def test_echelon_zero_rank_deficient_and_autocast_stability(self, device, dtype):
+        torch.manual_seed(4)
+        # Zero-grad and empty 2D parameter are finite no-ops when weight_decay=0
+        p_zero = Parameter(torch.ones(8, 12, device=device, dtype=dtype))
+        p_empty = Parameter(torch.empty(0, 4, device=device, dtype=dtype))
+        p_zero.grad = torch.zeros_like(p_zero)
+        p_empty.grad = torch.empty_like(p_empty)
+        opt_z = torch.optim.Echelon(
+            [p_zero, p_empty], lr=0.01, weight_decay=0.0, rank=2
+        )
+        opt_z.step()
+        self.assertEqual(p_zero, torch.ones_like(p_zero))
+
+        # Rejected add_param_group rolls back cleanly, and deepcopy before first step initializes state safely
+        with self.assertRaisesRegex(ValueError, "Echelon only supports 2D parameters"):
+            opt_z.add_param_group(
+                {"params": [Parameter(torch.zeros(4, device=device, dtype=dtype))]}
+            )
+        self.assertEqual(len(opt_z.param_groups), 1)
+
+        p_uninit = Parameter(torch.randn(8, 12, device=device, dtype=dtype))
+        p_copy, opt_copy = deepcopy(
+            (
+                p_uninit,
+                torch.optim.Echelon([p_uninit], lr=0.01, weight_decay=0.0, rank=2),
+            )
+        )
+        p_copy.grad = torch.randn_like(p_copy)
+        opt_copy.step()
+        self.assertIn("subspace_frame", opt_copy.state[p_copy])
+
+        # Dense rotated rank-2 momentum damps roundoff tail and ignores ambient bf16 autocast and TF32 matmuls
+        q_l, _ = torch.linalg.qr(torch.randn(12, 12, device=device, dtype=dtype))
+        q_r, _ = torch.linalg.qr(torch.randn(16, 16, device=device, dtype=dtype))
+        g_low = (
+            q_l[:, :2]
+            @ torch.diag(torch.tensor([4.0, 1.2], device=device, dtype=dtype))
+            @ q_r[:, :2].T
+        )
+        p_rot = Parameter(torch.zeros(12, 16, device=device, dtype=dtype))
+        p_rot.grad = g_low.clone()
+        torch.optim.Echelon(
+            [p_rot], lr=1.0, weight_decay=0.0, rank=4, adjust_lr_fn="spectral_unclamped"
+        ).step()
+        self.assertLessEqual(torch.linalg.svdvals(p_rot)[2].item(), 2e-2)
+
+        dev_type = torch.device(device).type
+        if torch.amp.autocast_mode.is_autocast_available(dev_type):
+            p_ac = Parameter(torch.zeros(12, 16, device=device, dtype=dtype))
+            p_ac.grad = g_low.clone()
+            opt_ac = torch.optim.Echelon(
+                [p_ac],
+                lr=1.0,
+                weight_decay=0.0,
+                rank=4,
+                adjust_lr_fn="spectral_unclamped",
+            )
+            with torch.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                opt_ac.step()
+            self.assertEqual(p_ac, p_rot)
+
+        if dev_type == "cuda":
+            saved_precision = torch.backends.cuda.matmul.fp32_precision
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+            try:
+                p_tf32 = Parameter(torch.zeros(12, 16, device=device, dtype=dtype))
+                p_tf32.grad = g_low.clone()
+                torch.optim.Echelon(
+                    [p_tf32],
+                    lr=1.0,
+                    weight_decay=0.0,
+                    rank=4,
+                    adjust_lr_fn="spectral_unclamped",
+                ).step()
+                self.assertEqual(torch.backends.cuda.matmul.fp32_precision, "tf32")
+            finally:
+                torch.backends.cuda.matmul.fp32_precision = saved_precision
+            self.assertEqual(p_tf32, p_rot)
 
 
 class TestOptimizerLoadStateDictContext(TestCase):
