@@ -20,6 +20,7 @@ from torch._C._dynamo.guards import (
     compute_overlapping_tensor_groups,
     compute_overlapping_tensors,
 )
+from torch._dynamo.source import is_constant_source
 from torch._functorch._aot_autograd.schemas import PlainTensorMeta
 from torch._guards import StorageOverlapPartition
 from torch._subclasses.functional_tensor import FunctionalTensor
@@ -434,6 +435,10 @@ def add_input_mutation_storage_overlap_partition_guard(
     for i, inpt in enumerate(fwd_inputs):
         source = sources[i]
         if not isinstance(inpt, Tensor) or source is None or source in seen_sources:
+            continue
+        # Constant sources are assumed graph-owned, and their names may not resolve
+        # in the frame.
+        if is_constant_source(source):
             continue
         tensor_indices.append(i)
         seen_sources.add(source)
