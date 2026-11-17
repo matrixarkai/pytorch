@@ -7199,6 +7199,7 @@
     CompositeExplicitAutograd: _grouped_mm
     CUDA: _grouped_mm_cuda
     MPS: _grouped_mm_mps
+  autogen: _grouped_mm.out
 
 # NOTE [ Sparse: autograd and API ]
 #
