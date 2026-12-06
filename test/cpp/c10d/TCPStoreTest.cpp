@@ -7,8 +7,34 @@
 
 #include <gtest/gtest.h>
 
+#include <torch/csrc/distributed/c10d/HashStore.hpp>
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/StoreExchange.hpp>
+
+TEST(StoreExchangeTest, BroadcastAgreementAndCleanup) {
+  constexpr int ranks = 16;
+  constexpr int rounds = 24;
+  const auto store = c10::make_intrusive<c10d::HashStore>();
+  std::vector<std::thread> workers;
+  for (int rank = 0; rank < ranks; ++rank) {
+    workers.emplace_back([rank, &store] {
+      c10d::symmetric_memory::StoreExchange exchange("multicast-test");
+      for (int round = 0; round < rounds; ++round) {
+        const int root = round % ranks;
+        const uint64_t expected = 0x4000 + round;
+        const uint64_t provided = rank == root ? expected : 0;
+        EXPECT_EQ(exchange.broadcast(store, rank, ranks, root, provided), expected);
+        EXPECT_TRUE(exchange.all_true(store, ranks, true));
+        EXPECT_FALSE(exchange.all_true(store, ranks, rank != root));
+      }
+    });
+  }
+  for (auto& thread : workers) {
+    thread.join();
+  }
+  EXPECT_EQ(store->getNumKeys(), 0);
+}
 
 constexpr int64_t kShortStoreTimeoutMillis = 100;
 constexpr int defaultTimeout = 20;
