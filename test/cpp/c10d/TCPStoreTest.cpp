@@ -1,9 +1,12 @@
 #include <c10/util/irange.h>
 #include "StoreTestCommon.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -52,6 +55,38 @@ c10::intrusive_ptr<c10d::TCPStore> _createServer(
           /* timeout */ std::chrono::seconds(timeout),
           /* multiTenant */ false,
           /* masterListenFd */ std::nullopt});
+}
+
+TEST(StoreExchangeTest, BroadcastAndAgreementOverTCPStore) {
+  constexpr int ranks = 4;
+  const auto server = _createServer();
+  c10d::TCPStoreOptions options;
+  options.port = server->getPort();
+  options.waitWorkers = false;
+  options.timeout = std::chrono::seconds(defaultTimeout);
+
+  std::vector<c10::intrusive_ptr<c10d::TCPStore>> clients;
+  for (int rank = 0; rank < ranks; ++rank) {
+    clients.push_back(c10::make_intrusive<c10d::TCPStore>("127.0.0.1", options));
+  }
+  const auto initial_keys = server->getNumKeys();
+  std::vector<std::thread> workers;
+  for (int rank = 0; rank < ranks; ++rank) {
+    workers.emplace_back([rank, &clients] {
+      const auto& store = clients[rank];
+      c10d::symmetric_memory::StoreExchange exchange("multicast-tcp-test");
+      for (int root = 0; root < ranks; ++root) {
+        const int value = rank == root ? 100 + root : -1;
+        EXPECT_EQ(exchange.broadcast(store, rank, ranks, root, value), 100 + root);
+        EXPECT_FALSE(exchange.all_true(store, ranks, rank != root));
+        EXPECT_TRUE(exchange.all_true(store, ranks, true));
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  EXPECT_EQ(server->getNumKeys(), initial_keys);
 }
 
 // Different ports for different tests.
