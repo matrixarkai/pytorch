@@ -102,14 +102,15 @@ class StoreExchange {
     }
     const auto key = collective_key(store, "all_true");
     const auto votes_key = key + "/votes";
-    const auto failed_key = key + "/failed";
     const auto result_key = key + "/result";
-    if (!value) {
-      store->set(failed_key, std::vector<uint8_t>{1});
-    }
+    // The low part counts all votes. The high part counts failed votes.
+    // The stride exceeds the maximum number of votes, so the low part
+    // cannot carry into the high part. An int-sized group fits in int64_t.
+    const auto stride = static_cast<int64_t>(world_size) + 1;
+    const auto votes = store->add(votes_key, value ? 1 : 1 + stride);
     std::vector<uint8_t> result;
-    if (store->add(votes_key, 1) == world_size) {
-      result.push_back(static_cast<uint8_t>(!store->check({failed_key})));
+    if (votes % stride == world_size) {
+      result.push_back(static_cast<uint8_t>(votes == world_size));
       store->set(result_key, result);
     } else {
       result = store->get(result_key);
@@ -117,7 +118,7 @@ class StoreExchange {
     TORCH_CHECK(
         result.size() == 1 && result.front() <= 1,
         "Invalid Store agreement result");
-    acknowledge(store, key, world_size, {votes_key, failed_key, result_key});
+    acknowledge(store, key, world_size, {votes_key, result_key});
     return result.front() != 0;
   }
 
