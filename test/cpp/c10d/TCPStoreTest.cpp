@@ -30,6 +30,7 @@ TEST(StoreExchangeTest, BroadcastAgreementAndCleanup) {
         EXPECT_EQ(exchange.broadcast(store, rank, ranks, root, provided), expected);
         EXPECT_TRUE(exchange.all_true(store, ranks, true));
         EXPECT_FALSE(exchange.all_true(store, ranks, rank != root));
+        EXPECT_FALSE(exchange.all_true(store, ranks, false));
       }
     });
   }
@@ -79,6 +80,7 @@ TEST(StoreExchangeTest, BroadcastAndAgreementOverTCPStore) {
         const int value = rank == root ? 100 + root : -1;
         EXPECT_EQ(exchange.broadcast(store, rank, ranks, root, value), 100 + root);
         EXPECT_FALSE(exchange.all_true(store, ranks, rank != root));
+        EXPECT_FALSE(exchange.all_true(store, ranks, false));
         EXPECT_TRUE(exchange.all_true(store, ranks, true));
       }
     });
