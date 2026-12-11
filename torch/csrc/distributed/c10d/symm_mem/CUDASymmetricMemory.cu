@@ -936,15 +936,9 @@ static void init_multicast_for_block(
   // failed at, so a rank never decides on its own to stop: it reports its own
   // outcome and the whole group degrades together.
   auto all_ranks_succeeded = [&](bool local_success) {
-    auto flag = static_cast<uint8_t>(local_success);
-    auto rank_flags = use_pg
-        ? pg_all_gather(group, block->device_idx, flag)
-        : storeExchange.all_gather(store, rank, world_size, flag);
-    bool all_succeed = true;
-    for (const auto r : c10::irange(world_size)) {
-      all_succeed &= (rank_flags[r] != 0);
-    }
-    return all_succeed;
+    return use_pg
+        ? pg_all_true(group, block->device_idx, local_success)
+        : storeExchange.all_true(store, world_size, local_success);
   };
 
   Setup setup(block);
@@ -963,10 +957,8 @@ static void init_multicast_for_block(
   } else if (use_pg) {
     recv_handle = pg_broadcast(group, block->device_idx, 0, exported_handle);
   } else {
-    // TODO implement storeExchange.broadcast
-    auto gathered_handles =
-        storeExchange.all_gather(store, rank, world_size, exported_handle);
-    recv_handle = std::move(gathered_handles[0]);
+    recv_handle =
+        storeExchange.broadcast(store, rank, world_size, 0, exported_handle);
   }
   if (memcmp(&recv_handle, &invalidator, sizeof(McHandleType)) == 0) {
     LOG(WARNING) << "SymmetricMemory[EXCHANGE_HANDLE]: gracefully skipping "

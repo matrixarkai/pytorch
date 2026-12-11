@@ -133,6 +133,24 @@ at::Tensor pg_broadcast_bytes(
   return bufs[0].cpu();
 }
 
+bool pg_all_true(
+    const c10::intrusive_ptr<c10d::ProcessGroup>& pg,
+    int device_idx,
+    bool value) {
+  TORCH_CHECK(pg != nullptr, "pg_all_true: null ProcessGroup");
+  c10::cuda::CUDAGuard guard(device_idx);
+  const uint8_t flag = value;
+  std::vector<at::Tensor> buffers{stage_bytes_to_device(&flag, 1, device_idx)};
+  c10d::AllreduceOptions opts;
+  opts.reduceOp = c10d::ReduceOp::MIN;
+  opts.asyncOp = false;
+  auto work = pg->allreduce(buffers, opts);
+  if (work != nullptr) {
+    work->wait();
+  }
+  return buffers.front().cpu().item<uint8_t>() != 0;
+}
+
 void pg_barrier(
     const c10::intrusive_ptr<c10d::ProcessGroup>& pg,
     int device_idx) {
