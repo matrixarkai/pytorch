@@ -79,6 +79,11 @@ TEST(StoreExchangeTest, BroadcastAndAgreementOverTCPStore) {
       for (int root = 0; root < ranks; ++root) {
         const int value = rank == root ? 100 + root : -1;
         EXPECT_EQ(exchange.broadcast(store, rank, ranks, root, value), 100 + root);
+        const auto gathered = exchange.all_gather(store, rank, ranks, rank + root);
+        ASSERT_EQ(gathered.size(), ranks);
+        for (int peer = 0; peer < ranks; ++peer) {
+          EXPECT_EQ(gathered[peer], peer + root);
+        }
         EXPECT_FALSE(exchange.all_true(store, ranks, rank != root));
         EXPECT_FALSE(exchange.all_true(store, ranks, false));
         EXPECT_TRUE(exchange.all_true(store, ranks, true));
