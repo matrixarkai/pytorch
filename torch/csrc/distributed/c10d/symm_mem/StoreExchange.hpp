@@ -5,10 +5,11 @@
 #include <c10/util/irange.h>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
-#include <initializer_list>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -35,13 +36,15 @@ class StoreExchange {
       T val) {
     static_assert(std::is_trivially_copyable_v<T>);
 
-    const size_t seq_id = next_seq_id(store);
+    TORCH_CHECK(rank >= 0 && rank < world_size, "Invalid Store gather rank");
+    if (world_size == 1) {
+      return {val};
+    }
+    const auto key = store_prefix_ + '/' + std::to_string(next_seq_id(store));
     std::vector<std::string> peer_keys;
     peer_keys.reserve(world_size);
     for (const auto r : c10::irange(world_size)) {
-      std::ostringstream oss;
-      oss << store_prefix_ << '/' << seq_id << '/' << r;
-      peer_keys.push_back(std::move(oss).str());
+      peer_keys.push_back(key + '/' + std::to_string(r));
     }
 
     {
@@ -61,6 +64,7 @@ class StoreExchange {
       std::memcpy(&peer_val, payloads[r].data(), sizeof(T));
       peer_vals.push_back(peer_val);
     }
+    acknowledge(store, key, world_size, peer_keys);
     return peer_vals;
   }
 
@@ -88,7 +92,7 @@ class StoreExchange {
       TORCH_CHECK(payload.size() == sizeof(T), "Invalid Store broadcast payload");
       std::memcpy(&value, payload.data(), sizeof(T));
     }
-    acknowledge(store, key, world_size, {payload_key});
+    acknowledge(store, key, world_size, std::array{payload_key});
     return value;
   }
 
@@ -118,7 +122,7 @@ class StoreExchange {
     TORCH_CHECK(
         result.size() == 1 && result.front() <= 1,
         "Invalid Store agreement result");
-    acknowledge(store, key, world_size, {votes_key, result_key});
+    acknowledge(store, key, world_size, std::array{votes_key, result_key});
     return result.front() != 0;
   }
 
@@ -146,7 +150,7 @@ class StoreExchange {
       const c10::intrusive_ptr<c10d::Store>& store,
       const std::string& key,
       int world_size,
-      std::initializer_list<std::string> payload_keys) {
+      std::span<const std::string> payload_keys) {
     const auto readers_key = key + "/readers";
     if (store->add(readers_key, 1) == world_size) {
       for (const auto& payload_key : payload_keys) {
