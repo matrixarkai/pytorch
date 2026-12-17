@@ -1,4 +1,7 @@
+#include <algorithm>
+
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/SmallVector.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/GroupStreamGuard.hpp>
@@ -86,62 +89,177 @@ __device__ inline void copy_bytes_vec16(
     }
 }
 
-__global__ void lsa_put_kernel(
-    void** buffer,  // buffers_dev_
-    int dst_peer,
-    size_t dst_byte_offset,
-    const void* src,
-    size_t nbytes
-) {
-    // Calculate index
-    const size_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stride = blockDim.x * gridDim.x;
+namespace {
 
-    // Calculate remote dst pointer
-    auto dst = get_remote_ptr(buffer, dst_peer, dst_byte_offset);
-    const char* src_bytes = reinterpret_cast<const char*>(src);
-    copy_bytes_vec16(src_bytes, dst, nbytes, tid, stride);
-}
+constexpr size_t kMaxRmaDimensions = 16;
 
-__global__ void lsa_put_signal_kernel(
-    void**  buffer,  // buffers_dev_
-    void**  signal_pad,  // signal pointer table (uint64_t-based)
-    int  dst_peer,
-    size_t  dst_byte_offset,  // data target offset (bytes)
-    const void*  src,  // local src
-    size_t  nbytes,
-    unsigned int* blocks_done,  // global counter of blocks done
-    uint64_t  signal_value     // value to write
-) {
-    const size_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stride = blockDim.x * gridDim.x;
+// Matching views on the two ranks use the same layout. Strides are sorted by
+// storage order, so consecutive axes can be folded before launching.
+struct RmaLayout {
+  size_t size[kMaxRmaDimensions]{};
+  size_t stride[kMaxRmaDimensions]{};
+  size_t dimensions = 0;
+  size_t elements = 0;
+  size_t element_bytes = 0;
+  size_t span_bytes = 0;
+};
 
-    // 1) data copy without signal set
-    auto dst = get_remote_ptr(buffer, dst_peer, dst_byte_offset);
-    const char* src_bytes = reinterpret_cast<const char*>(src);
-    copy_bytes_vec16(src_bytes, dst, nbytes, tid, stride);
+RmaLayout make_rma_layout(const at::Tensor& tensor) {
+  TORCH_CHECK(tensor.layout() == at::kStrided, "NCCL RMA requires a strided tensor");
+  TORCH_CHECK(!tensor.is_conj() && !tensor.is_neg(),
+              "NCCL RMA requires a view without conjugate or negative bits");
+  RmaLayout layout;
+  layout.elements = tensor.numel();
+  layout.element_bytes = tensor.element_size();
+  if (layout.elements == 0) {
+    return layout;
+  }
 
-    __syncthreads();
-    // Ensure all global writes from all SMs are visible system-wide
-    __threadfence_system();
-
-    // 2) system fence + signal set
-    if (threadIdx.x == 0) {
-        // This block is done; increment global completion counter
-        unsigned int prev = atomicAdd(blocks_done, 1);
-
-        // If this was the last block to finish:
-        if (prev == gridDim.x - 1) {
-            uint64_t* signal_pad_peer =
-            reinterpret_cast<uint64_t*>(signal_pad[dst_peer]);
-
-            // Single-writer: atomicExch is conservative but safe.
-            atomicExch(
-                reinterpret_cast<unsigned long long*>(signal_pad_peer),
-                static_cast<unsigned long long>(signal_value));
-        }
+  c10::SmallVector<int64_t, 8> axes;
+  for (const auto axis : c10::irange(tensor.dim())) {
+    if (tensor.size(axis) > 1) {
+      axes.push_back(axis);
     }
+  }
+  std::sort(axes.begin(), axes.end(), [&](int64_t lhs, int64_t rhs) {
+    return tensor.stride(lhs) < tensor.stride(rhs);
+  });
+
+  // Validate the span in element units before multiplying by element size.
+  const size_t available = tensor.storage().nbytes() / layout.element_bytes;
+  const size_t offset = tensor.storage_offset();
+  TORCH_CHECK(offset < available, "NCCL RMA view starts outside its allocation");
+  const size_t capacity = available - offset;
+  size_t span = 1;
+  for (const auto axis : axes) {
+    const size_t count = tensor.size(axis);
+    const int64_t step = tensor.stride(axis);
+    TORCH_CHECK(step > 0 && static_cast<size_t>(step) >= span,
+                "NCCL RMA requires a non-overlapping positive-stride view");
+    const size_t stride = step;
+    TORCH_CHECK(count - 1 <= (capacity - span) / stride,
+                "NCCL RMA view extends outside its allocation");
+    span += (count - 1) * stride;
+
+    if (layout.dimensions != 0) {
+      const size_t previous = layout.dimensions - 1;
+      if (stride / layout.stride[previous] == layout.size[previous] &&
+          stride % layout.stride[previous] == 0) {
+        layout.size[previous] *= count;
+        continue;
+      }
+    }
+    TORCH_CHECK(layout.dimensions < kMaxRmaDimensions,
+                "NCCL RMA supports at most 16 unmerged view dimensions");
+    layout.size[layout.dimensions] = count;
+    layout.stride[layout.dimensions] = stride;
+    ++layout.dimensions;
+  }
+  layout.span_bytes = span * layout.element_bytes;
+  return layout;
 }
+
+__device__ void copy_rma_view(
+    const char* src, char* dst, const RmaLayout& layout,
+    size_t tid, size_t grid_stride) {
+  if (layout.elements == 0) {
+    return;
+  }
+  if (layout.span_bytes == layout.elements * layout.element_bytes) {
+    copy_bytes_vec16(src, dst, layout.span_bytes, tid, grid_stride);
+    return;
+  }
+  for (size_t index = tid; index < layout.elements; index += grid_stride) {
+    size_t remaining = index;
+    size_t offset = 0;
+    for (size_t dim = 0; dim < layout.dimensions; ++dim) {
+      offset += (remaining % layout.size[dim]) * layout.stride[dim];
+      remaining /= layout.size[dim];
+    }
+    offset *= layout.element_bytes;
+    for (size_t byte = 0; byte < layout.element_bytes; ++byte) {
+      dst[offset + byte] = src[offset + byte];
+    }
+  }
+}
+
+template <bool Get, bool Signal>
+__global__ void lsa_rma_kernel(
+    void** buffers, void** signal_pads, int peer, size_t byte_offset,
+    char* local, RmaLayout layout, unsigned int* blocks_done, uint64_t signal) {
+  if (layout.elements != 0) {
+    auto* remote = get_remote_ptr(buffers, peer, byte_offset);
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    if constexpr (Get) {
+      copy_rma_view(remote, local, layout, tid, stride);
+    } else {
+      copy_rma_view(local, remote, layout, tid, stride);
+    }
+  }
+
+  if constexpr (Signal) {
+    // Each writer must fence before its block publishes completion.
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(blocks_done, 1) == gridDim.x - 1) {
+      auto* pad = reinterpret_cast<unsigned long long*>(signal_pads[peer]);
+      atomicExch(pad, static_cast<unsigned long long>(signal));
+    }
+  }
+}
+
+template <bool Get, bool Signal>
+void launch_rma_view(
+    at::Tensor& tensor, int64_t peer, const std::string& group, uint64_t signal = 0) {
+  const RmaLayout layout = make_rma_layout(tensor);
+  if constexpr (!Signal) {
+    if (layout.elements == 0) {
+      return;
+    }
+  }
+
+  c10::cuda::CUDAGuard guard(tensor.device());
+  auto memory = c10d::symmetric_memory::rendezvous(tensor, group);
+  TORCH_CHECK(memory, "NCCL RMA requires a symmetric-memory allocation");
+  TORCH_CHECK(peer >= 0 && peer < memory->get_world_size(),
+              "NCCL RMA peer must be a valid rank in the group");
+  size_t offset = 0;
+  if (layout.elements != 0) {
+    offset = tensor.storage_offset() * layout.element_bytes;
+    const size_t buffer_bytes = memory->get_buffer_size();
+    TORCH_CHECK(offset <= buffer_bytes && layout.span_bytes <= buffer_bytes - offset,
+                "NCCL RMA view extends beyond the registered buffer");
+  }
+
+  // Use bounded grid-stride traversal for large tensors and launch one block
+  // for an empty signaled put so it still publishes the signal.
+  constexpr size_t kMaxBlocks = 4096;
+  const auto work = layout.span_bytes == layout.elements * layout.element_bytes
+      ? layout.span_bytes / 16 + (layout.span_bytes % 16 != 0)
+      : layout.elements;
+  const auto blocks = std::clamp<size_t>(
+      work / THREADS_PER_BLOCK + (work % THREADS_PER_BLOCK != 0), 1, kMaxBlocks);
+  const auto launch = [&](unsigned int* counter, void** pads) {
+    lsa_rma_kernel<Get, Signal>
+        <<<blocks, THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
+            layout.elements == 0 ? nullptr : memory->get_buffer_ptrs_dev(),
+            pads, peer, offset,
+            layout.elements == 0 ? nullptr : static_cast<char*>(tensor.data_ptr()),
+            layout, counter, signal);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  if constexpr (Signal) {
+    GroupStreamGuard stream_guard(memory->get_group_name());
+    auto counter = at::zeros({1}, tensor.options().dtype(at::kInt));
+    launch(reinterpret_cast<unsigned int*>(counter.data_ptr<int>()),
+           memory->get_signal_pad_ptrs_dev());
+  } else {
+    launch(nullptr, nullptr);
+  }
+}
+
+} // namespace
 
 __global__ void nccl_wait_for_signal_kernel(
     void**  signal_pad,
@@ -174,23 +292,7 @@ void nccl_put(
     const int64_t peer,
     const std::optional<std::string>& group_name) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
-  // TODO: support non-contiguous tensors
-  TORCH_CHECK(tensor.is_contiguous(),
-      "put op currently supports contiguous tensors only");
-  const auto group = group_or_default(group_name);
-  auto symm_mem = c10d::symmetric_memory::rendezvous(tensor, group);
-  int threads = THREADS_PER_BLOCK;
-  int blocks  = (tensor.numel() + threads - 1) / threads;
-  c10::cuda::CUDAGuard guard(tensor.device());
-  size_t nbytes = tensor.numel() * c10::elementSize(tensor.scalar_type());
-
-  lsa_put_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-    symm_mem->get_buffer_ptrs_dev(),
-    peer,
-    0,
-    tensor.data_ptr(),
-    nbytes);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  launch_rma_view<false, false>(tensor, peer, group_or_default(group_name));
 #else
   TORCH_CHECK(false, "NCCL symmetric memory is not supported. Requires NCCL >= 2.28.9");
 #endif
@@ -227,38 +329,7 @@ void nccl_put_with_signal(
     int64_t peer,
     const std::optional<std::string>& group_name) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
-  // TODO: support non-contiguous tensors
-  TORCH_CHECK(tensor.is_contiguous(),
-      "put op currently supports contiguous tensors only");
-  const auto group = group_or_default(group_name);
-  auto symm_mem = c10d::symmetric_memory::rendezvous(tensor, group);
-  c10::cuda::CUDAGuard guard(tensor.device());
-  GroupStreamGuard stream_guard(symm_mem->get_group_name());
-  auto stream = at::cuda::getCurrentCUDAStream();
-
-  // Always use device-side kernel because this function writes a SPECIFIC signal value.
-  // ncclPutSignal expects a channel index (0-7) for the signal parameter, not a signal value,
-  // so it's not suitable for this API which needs to write specific values to the signal pad.
-  int threads = THREADS_PER_BLOCK;
-  int blocks = (tensor.numel() + threads - 1) / threads;
-  auto opts = at::TensorOptions()
-    .dtype(at::kInt)
-    .device(tensor.device());
-  at::Tensor blocks_done = at::zeros({1}, opts);
-  unsigned int* blocks_done_dev =
-    reinterpret_cast<unsigned int*>(blocks_done.data_ptr<int>());
-  size_t nbytes = tensor.numel() * c10::elementSize(tensor.scalar_type());
-
-  lsa_put_signal_kernel<<<blocks, threads, 0, stream>>>(
-    symm_mem->get_buffer_ptrs_dev(),
-    symm_mem->get_signal_pad_ptrs_dev(),
-    peer,
-    0,
-    tensor.data_ptr(),
-    nbytes,
-    blocks_done_dev,
-    signal);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  launch_rma_view<false, true>(tensor, peer, group_or_default(group_name), signal);
 #else
   TORCH_CHECK(false, "NCCL symmetric memory is not supported. Requires NCCL >= 2.28.9");
 #endif
@@ -287,23 +358,7 @@ void nccl_get(
     const int64_t peer,
     const std::optional<std::string>& group_name) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
-  // TODO: support non-contiguous tensors
-  TORCH_CHECK(tensor.is_contiguous(),
-      "get op currently supports contiguous tensors only");
-  const auto group = group_or_default(group_name);
-  auto symm_mem = c10d::symmetric_memory::rendezvous(tensor, group);
-  c10::cuda::CUDAGuard guard(tensor.device());
-  int threads = THREADS_PER_BLOCK;
-  int blocks  = (tensor.numel() + threads - 1) / threads;
-  size_t nbytes = tensor.numel() * c10::elementSize(tensor.scalar_type());
-
-  lsa_get_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-    symm_mem->get_buffer_ptrs_dev(),
-    peer,
-    0,
-    tensor.data_ptr(),
-    nbytes);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  launch_rma_view<true, false>(tensor, peer, group_or_default(group_name));
 #else
   TORCH_CHECK(false, "NCCL symmetric memory is not supported. Requires NCCL >= 2.28.9");
 #endif
