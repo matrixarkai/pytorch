@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import gc
+import math
 import os
 import sys
 import time
@@ -1315,6 +1316,54 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         torch.cuda.synchronize()
         rank_sum = float(sum(r + 1 for r in range(self.world_size)))
         self.assertEqual(ok_out[0], torch.full_like(ok_out[0], rank_sum))
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_nccl_version((2, 29, 0), "requires NCCL device communicators")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("axes", [(2, 0), (0, -1), (-1, 1)])
+    def test_all_to_all_general_axes(self, axes):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        scatter, gather = (dim % 4 for dim in axes)
+        local_shape = [3, 3, 5, 4]
+        input_shape = local_shape.copy()
+        input_shape[scatter] *= self.world_size
+        output_shape = local_shape.copy()
+        output_shape[gather] *= self.world_size
+        numel = math.prod(input_shape)
+        storage = symm_mem.empty(
+            numel + 4, dtype=torch.int32, device=self.device
+        )
+        symm_mem.rendezvous(storage, group=group)
+        buf = storage[4:].view(input_shape)
+        values = torch.arange(numel, dtype=buf.dtype, device=self.device)
+        buf.copy_((values + self.rank * numel).view(input_shape))
+
+        # Deliberately vary the output alignment across ranks. Peers still
+        # need identical CTA counts even when their copy widths differ.
+        shift = self.rank % 2
+        out_storage = torch.full(
+            (numel + 2,), -1, dtype=buf.dtype, device=self.device
+        )
+        out = out_storage[shift : shift + numel].view(output_shape)
+        symm_mem.all_to_all_nd(buf, out, *axes, group=group)
+        expected = torch.cat(
+            [
+                (values + peer * numel)
+                .view(input_shape)
+                .chunk(self.world_size, dim=scatter)[self.rank]
+                for peer in range(self.world_size)
+            ],
+            dim=gather,
+        )
+        self.assertEqual(out, expected)
+        self.assertEqual(out_storage[:shift], torch.full_like(out_storage[:shift], -1))
+        self.assertEqual(
+            out_storage[shift + numel :],
+            torch.full_like(out_storage[shift + numel :], -1),
+        )
 
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_nccl_version((2, 28, 0), "nccl_all_to_all_nd requires nccl 2.28")
