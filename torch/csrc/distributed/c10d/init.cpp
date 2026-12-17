@@ -8,6 +8,7 @@
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
+#include <torch/csrc/distributed/c10d/checkpoint/ReadWindows.hpp>
 #include <torch/csrc/distributed/c10d/checkpoint/ReshardPlanner.hpp>
 #include <torch/csrc/distributed/c10d/control_plane/WorkerServer.hpp>
 #include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
@@ -644,6 +645,12 @@ PyObject* c10d_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
   auto module = py::handle(m).cast<py::module>();
 
   using ::c10d::checkpoint::ReshardReadCursor;
+  module.def(
+      "_checkpoint_read_windows",
+      &::c10d::checkpoint::checkpointReadWindows,
+      py::arg("ranges"),
+      py::arg("max_bytes"),
+      py::call_guard<py::gil_scoped_release>());
   py::class_<ReshardReadCursor>(module, "_CheckpointReadCursor")
       .def(
           "next_batch",
