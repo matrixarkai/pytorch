@@ -91,5 +91,23 @@ TEST(NativeReshardPlannerTest, PrunesAlongTheShardedAxis) {
   }
 }
 
+TEST(NativeReshardPlannerTest, PrunesNestedChunksThatShareACenter) {
+  constexpr int64_t count = 16384;
+  std::vector<Chunk> saved;
+  for (int64_t i = 0; i < count; ++i) {
+    saved.push_back({{i}, {2 * (count - i)}});
+  }
+  const std::vector<Chunk> requested(5, Chunk{{0}, {1}});
+  QueryStatistics statistics;
+  const auto plan = planReshardReads(saved, requested, &statistics);
+  ASSERT_TRUE(plan.has_value());
+  std::vector<int64_t> expected;
+  for (int64_t target = 0; target < 5; ++target) {
+    expected.insert(expected.end(), {target, 0, 0, 0, 1});
+  }
+  EXPECT_EQ(*plan, expected);
+  EXPECT_LE(statistics.candidateBoxes, 5 * 8);
+}
+
 } // namespace
 } // namespace c10d::checkpoint

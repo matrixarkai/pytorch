@@ -30,6 +30,9 @@ size_t SpatialIndex::build(size_t begin, size_t end) {
   const auto dimensions = chunks_.dimensions();
   size_t axis = 0;
   int64_t widest = 0;
+  size_t boundaryAxis = 0;
+  bool useUpperBoundary = false;
+  int64_t widestBoundary = 0;
   // Choose on center spread. A long axis shared by every chunk gives no
   // pruning, even when its global extent is much larger than the sharded axis.
   for (size_t dim = 0; dim < dimensions; ++dim) {
@@ -37,10 +40,14 @@ size_t SpatialIndex::build(size_t begin, size_t end) {
     int64_t hi = 0;
     int64_t firstCenter = lo;
     int64_t lastCenter = 0;
+    int64_t lastLower = 0;
+    int64_t firstUpper = lo;
     for (size_t position = begin; position < end; ++position) {
       const auto box = chunks_[indices_[position]];
       lo = std::min(lo, box.lower[dim]);
       hi = std::max(hi, box.upper[dim]);
+      lastLower = std::max(lastLower, box.lower[dim]);
+      firstUpper = std::min(firstUpper, box.upper[dim]);
       const int64_t midpoint = center(box, dim);
       firstCenter = std::min(firstCenter, midpoint);
       lastCenter = std::max(lastCenter, midpoint);
@@ -51,15 +58,31 @@ size_t SpatialIndex::build(size_t begin, size_t end) {
       widest = lastCenter - firstCenter;
       axis = dim;
     }
+    const int64_t lowerSpread = lastLower - lo;
+    const int64_t upperSpread = hi - firstUpper;
+    if (std::max(lowerSpread, upperSpread) > widestBoundary) {
+      widestBoundary = std::max(lowerSpread, upperSpread);
+      boundaryAxis = dim;
+      useUpperBoundary = upperSpread > lowerSpread;
+    }
   }
-  if (end - begin <= kLeafSize || widest == 0) {
+  if (end - begin <= kLeafSize || widestBoundary == 0) {
     return index;
   }
 
+  // Nested chunks can share a center while covering very different ranges.
+  // Partition by an endpoint in that case so queries can still prune.
+  auto splitCoordinate = [&](size_t chunk) {
+    const auto box = chunks_[chunk];
+    if (widest != 0) {
+      return center(box, axis);
+    }
+    return useUpperBoundary ? box.upper[boundaryAxis] : box.lower[boundaryAxis];
+  };
   const size_t mid = begin + (end - begin) / 2;
   auto compare = [&](size_t left, size_t right) {
-    const int64_t lhs = center(chunks_[left], axis);
-    const int64_t rhs = center(chunks_[right], axis);
+    const int64_t lhs = splitCoordinate(left);
+    const int64_t rhs = splitCoordinate(right);
     return lhs < rhs || (lhs == rhs && left < right);
   };
   std::nth_element(
