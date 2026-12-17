@@ -43,7 +43,8 @@
     }                                              \
   }
 
-#define DISPATCH_WORLD_SIZES_NO_DEFAULT(world_size, ...)                 \
+#if defined(USE_ROCM)
+#define DISPATCH_TWO_SHOT_WORLD_SIZES(world_size, ...)                 \
   switch (world_size) {                                                  \
     INT_SWITCH_CASE(k_world_size, 8, __VA_ARGS__);                       \
     INT_SWITCH_CASE(k_world_size, 4, __VA_ARGS__);                       \
@@ -52,6 +53,11 @@
       TORCH_CHECK(false, "Not implemented for world_size=", world_size); \
     }                                                                    \
   }
+
+#else
+#define DISPATCH_TWO_SHOT_WORLD_SIZES(world_size, ...) \
+  DISPATCH_WORLD_SIZES(world_size, __VA_ARGS__)
+#endif
 
 #define DISPATCH_ALIGNMENTS_16_8_4(alignment, ...)                    \
   switch (alignment) {                                                \
@@ -782,30 +788,43 @@ static __launch_bounds__(two_shot_all_reduce_max_num_threads) __global__
   }
   __syncthreads();
   for (size_t i = offset; i < numel_per_rank; i += stride) {
-    Vec<alignment> tmp[k_world_size];
+    if constexpr (k_world_size > 0) {
+      Vec<alignment> tmp[k_world_size];
 #pragma unroll k_world_size
-    for (size_t step = 0; step < k_world_size; ++step) {
-      size_t remote_rank = (rank + step) % k_world_size;
-      size_t remote_start = numel_per_rank * remote_rank;
+      for (size_t step = 0; step < k_world_size; ++step) {
+        size_t remote_rank = (rank + step) % k_world_size;
+        size_t remote_start = numel_per_rank * remote_rank;
 #if defined (USE_ROCM)
-      tmp[step] = at::native::memory::ld_vec<alignment>(
-          input_ptrs[remote_rank] + input_offset + min(remote_start + i, numel-1));
+        tmp[step] = at::native::memory::ld_vec<alignment>(
+            input_ptrs[remote_rank] + input_offset + min(remote_start + i, numel-1));
 #else
-      if (remote_start + i >= numel) {
-        continue;
-      }
-      tmp[step] = at::native::memory::ld_vec<alignment>(
-          input_ptrs[remote_rank] + input_offset + remote_start + i);
+        if (remote_start + i >= numel) {
+          continue;
+        }
+        tmp[step] = at::native::memory::ld_vec<alignment>(
+            input_ptrs[remote_rank] + input_offset + remote_start + i);
 #endif
-    }
-#pragma unroll k_world_size
-    for (size_t step = 0; step < k_world_size; ++step) {
-      size_t remote_rank = (rank + step) % k_world_size;
-      size_t remote_start = numel_per_rank * remote_rank;
-      if (remote_start + i >= numel) {
-        continue;
       }
-      at::native::memory::st_vec<alignment>(output_ptr + remote_start + i, tmp[step]);
+#pragma unroll k_world_size
+      for (size_t step = 0; step < k_world_size; ++step) {
+        size_t remote_rank = (rank + step) % k_world_size;
+        size_t remote_start = numel_per_rank * remote_rank;
+        if (remote_start + i >= numel) {
+          continue;
+        }
+        at::native::memory::st_vec<alignment>(output_ptr + remote_start + i, tmp[step]);
+      }
+    } else {
+      // Keep register usage independent of group size in the runtime path.
+      for (size_t step = 0; step < world_size; ++step) {
+        const size_t peer = (rank + step) % world_size;
+        const size_t index = numel_per_rank * peer + i;
+        if (index < numel) {
+          const auto vec = at::native::memory::ld_vec<alignment>(
+              input_ptrs[peer] + input_offset + index);
+          at::native::memory::st_vec<alignment>(output_ptr + index, vec);
+        }
+      }
     }
   }
   // need to make sure all blocks exit simultaneously so that the data
@@ -954,7 +973,7 @@ at::Tensor two_shot_all_reduce_impl(
     AT_DISPATCH_FLOAT_AND_BFLOAT16(
         input.scalar_type(), "two_shot_all_reduce", [&]() {
           DISPATCH_ALIGNMENTS_16_8_4(alignment, [&]() {
-            DISPATCH_WORLD_SIZES_NO_DEFAULT(symm_mem->get_world_size(), [&]() {
+            DISPATCH_TWO_SHOT_WORLD_SIZES(symm_mem->get_world_size(), [&]() {
               two_shot_all_reduce_kernel<scalar_t, k_alignment, k_world_size>
                   <<<num_blocks,
                      num_threads,
@@ -1022,58 +1041,59 @@ at::Tensor reduce_scatter_out(
       "reduce_scatter: input must be allocated with empty_strided_p2p().");
   GroupStreamGuard stream_guard(group_name);
 
-  const size_t alignment = get_and_verify_alignment(input, "reduce_scatter");
-
-  const size_t output_alignment =
-      get_and_verify_alignment(input, "reduce_scatter");
-
   TORCH_CHECK(
-      input.numel() %
-              (symm_mem->get_world_size() *
-               (alignment / input.element_size())) ==
-          0,
-      "expected number of elements to be divisible by world_size * alignment, number of elements ",
-      input.numel(),
-      " world size ",
-      symm_mem->get_world_size(),
-      "alignment ",
-      alignment);
+      input.scalar_type() == output.scalar_type(),
+      "reduce_scatter: input and output must have the same dtype.");
+  const size_t world_size = symm_mem->get_world_size();
+  const auto input_alignment = get_and_verify_alignment(input, "reduce_scatter");
+  TORCH_CHECK(
+      input.numel() % world_size == 0,
+      "reduce_scatter: input size must be divisible by world size");
 
+  int64_t shard_width = input.numel() / world_size;
   if (split_last_dim) {
-    TORCH_CHECK(input.dim() == output.dim());
+    TORCH_CHECK(input.dim() > 0 && input.dim() == output.dim());
     bool are_equal_except_last = std::equal(
         input.sizes().begin(), input.sizes().end() - 1, output.sizes().begin());
     TORCH_CHECK(
         are_equal_except_last,
         "reduce_scatter expected input and output to have same sizes except in the last dimension");
     TORCH_CHECK(
-        output.size(-1) == input.size(-1) / symm_mem->get_world_size(),
-        "reduce_scatter expected output last dim size to be input last dim size / world_size");
-
+        input.size(-1) % world_size == 0,
+        "reduce_scatter: last dimension must be divisible by world size");
+    shard_width = input.size(-1) / world_size;
     TORCH_CHECK(
-        input.size(-1) %
-                (symm_mem->get_world_size() *
-                 (alignment / input.element_size())) ==
-            0,
-        "expected last dimension to be divisible by world_size * alignment, last dimension ",
-        input.size(-1),
-        " world size ",
-        symm_mem->get_world_size(),
-        "alignment ",
-        alignment);
+        output.size(-1) == shard_width,
+        "reduce_scatter expected output last dim size to be input last dim size / world_size");
   } else {
     TORCH_CHECK(input.dim() == 1, "reduce_scatter expected 1D input");
     TORCH_CHECK(output.dim() == 1, "reduce_scatter expected 1D output");
-    TORCH_CHECK(output.numel() == input.numel() / symm_mem->get_world_size());
+    TORCH_CHECK(output.numel() == shard_width);
   }
   if (input.numel() == 0) {
-    TORCH_CHECK(input.scalar_type() == output.scalar_type());
     return output;
   }
 
+  const auto shard_alignment =
+      at::native::memory::get_alignment(shard_width * input.element_size());
+#if defined(USE_ROCM)
+  const auto alignment = input_alignment;
   TORCH_CHECK(
-      output_alignment >= alignment,
-      "reduce_scatter: output alignment should be not smaller than input alignment");
+      shard_alignment >= alignment,
+      "reduce_scatter: shard size must be divisible by the input alignment");
+#else
+  // Rank boundaries must align with the vector width, even when the full
+  // input allocation can support a wider vector.
+  const auto alignment = std::min(input_alignment, shard_alignment);
+  TORCH_CHECK(
+      alignment >= 4,
+      "reduce_scatter: each shard must contain a multiple of four bytes");
+#endif
+  TORCH_CHECK(
+      at::native::memory::get_alignment(
+          reinterpret_cast<uintptr_t>(output.const_data_ptr())) >= alignment,
+      "reduce_scatter: output pointer must be aligned to ", alignment,
+      " bytes");
 
   int num_blocks = 0, num_threads = 0;
   init_elementwise_launch_config(
@@ -1090,7 +1110,7 @@ at::Tensor reduce_scatter_out(
     AT_DISPATCH_FLOAT_AND_BFLOAT16(
         input.scalar_type(), "two_shot_all_reduce", [&]() {
           DISPATCH_ALIGNMENTS_16_8_4(alignment, [&]() {
-            DISPATCH_WORLD_SIZES_NO_DEFAULT(symm_mem->get_world_size(), [&]() {
+            DISPATCH_TWO_SHOT_WORLD_SIZES(symm_mem->get_world_size(), [&]() {
               two_shot_all_reduce_kernel<
                   scalar_t,
                   k_alignment,
@@ -1119,7 +1139,7 @@ at::Tensor reduce_scatter_out(
     AT_DISPATCH_FLOAT_AND_BFLOAT16(
         input.scalar_type(), "two_shot_all_reduce", [&]() {
           DISPATCH_ALIGNMENTS_16_8_4(alignment, [&]() {
-            DISPATCH_WORLD_SIZES_NO_DEFAULT(symm_mem->get_world_size(), [&]() {
+            DISPATCH_TWO_SHOT_WORLD_SIZES(symm_mem->get_world_size(), [&]() {
               two_shot_all_reduce_kernel<
                   scalar_t,
                   k_alignment,
