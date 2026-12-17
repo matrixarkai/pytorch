@@ -43,7 +43,8 @@
     }                                              \
   }
 
-#define DISPATCH_WORLD_SIZES_NO_DEFAULT(world_size, ...)                 \
+#if defined(USE_ROCM)
+#define DISPATCH_TWO_SHOT_WORLD_SIZES(world_size, ...)                 \
   switch (world_size) {                                                  \
     INT_SWITCH_CASE(k_world_size, 8, __VA_ARGS__);                       \
     INT_SWITCH_CASE(k_world_size, 4, __VA_ARGS__);                       \
@@ -52,6 +53,11 @@
       TORCH_CHECK(false, "Not implemented for world_size=", world_size); \
     }                                                                    \
   }
+
+#else
+#define DISPATCH_TWO_SHOT_WORLD_SIZES(world_size, ...) \
+  DISPATCH_WORLD_SIZES(world_size, __VA_ARGS__)
+#endif
 
 #define DISPATCH_ALIGNMENTS_16_8_4(alignment, ...)                    \
   switch (alignment) {                                                \
@@ -782,30 +788,43 @@ static __launch_bounds__(two_shot_all_reduce_max_num_threads) __global__
   }
   __syncthreads();
   for (size_t i = offset; i < numel_per_rank; i += stride) {
-    Vec<alignment> tmp[k_world_size];
+    if constexpr (k_world_size > 0) {
+      Vec<alignment> tmp[k_world_size];
 #pragma unroll k_world_size
-    for (size_t step = 0; step < k_world_size; ++step) {
-      size_t remote_rank = (rank + step) % k_world_size;
-      size_t remote_start = numel_per_rank * remote_rank;
+      for (size_t step = 0; step < k_world_size; ++step) {
+        size_t remote_rank = (rank + step) % k_world_size;
+        size_t remote_start = numel_per_rank * remote_rank;
 #if defined (USE_ROCM)
-      tmp[step] = at::native::memory::ld_vec<alignment>(
-          input_ptrs[remote_rank] + input_offset + min(remote_start + i, numel-1));
+        tmp[step] = at::native::memory::ld_vec<alignment>(
+            input_ptrs[remote_rank] + input_offset + min(remote_start + i, numel-1));
 #else
-      if (remote_start + i >= numel) {
-        continue;
-      }
-      tmp[step] = at::native::memory::ld_vec<alignment>(
-          input_ptrs[remote_rank] + input_offset + remote_start + i);
+        if (remote_start + i >= numel) {
+          continue;
+        }
+        tmp[step] = at::native::memory::ld_vec<alignment>(
+            input_ptrs[remote_rank] + input_offset + remote_start + i);
 #endif
-    }
-#pragma unroll k_world_size
-    for (size_t step = 0; step < k_world_size; ++step) {
-      size_t remote_rank = (rank + step) % k_world_size;
-      size_t remote_start = numel_per_rank * remote_rank;
-      if (remote_start + i >= numel) {
-        continue;
       }
-      at::native::memory::st_vec<alignment>(output_ptr + remote_start + i, tmp[step]);
+#pragma unroll k_world_size
+      for (size_t step = 0; step < k_world_size; ++step) {
+        size_t remote_rank = (rank + step) % k_world_size;
+        size_t remote_start = numel_per_rank * remote_rank;
+        if (remote_start + i >= numel) {
+          continue;
+        }
+        at::native::memory::st_vec<alignment>(output_ptr + remote_start + i, tmp[step]);
+      }
+    } else {
+      // Keep register usage independent of group size in the runtime path.
+      for (size_t step = 0; step < world_size; ++step) {
+        const size_t peer = (rank + step) % world_size;
+        const size_t index = numel_per_rank * peer + i;
+        if (index < numel) {
+          const auto vec = at::native::memory::ld_vec<alignment>(
+              input_ptrs[peer] + input_offset + index);
+          at::native::memory::st_vec<alignment>(output_ptr + index, vec);
+        }
+      }
     }
   }
   // need to make sure all blocks exit simultaneously so that the data
@@ -954,7 +973,7 @@ at::Tensor two_shot_all_reduce_impl(
     AT_DISPATCH_FLOAT_AND_BFLOAT16(
         input.scalar_type(), "two_shot_all_reduce", [&]() {
           DISPATCH_ALIGNMENTS_16_8_4(alignment, [&]() {
-            DISPATCH_WORLD_SIZES_NO_DEFAULT(symm_mem->get_world_size(), [&]() {
+            DISPATCH_TWO_SHOT_WORLD_SIZES(symm_mem->get_world_size(), [&]() {
               two_shot_all_reduce_kernel<scalar_t, k_alignment, k_world_size>
                   <<<num_blocks,
                      num_threads,
@@ -1025,7 +1044,7 @@ at::Tensor reduce_scatter_out(
   const size_t alignment = get_and_verify_alignment(input, "reduce_scatter");
 
   const size_t output_alignment =
-      get_and_verify_alignment(input, "reduce_scatter");
+      get_and_verify_alignment(output, "reduce_scatter");
 
   TORCH_CHECK(
       input.numel() %
@@ -1090,7 +1109,7 @@ at::Tensor reduce_scatter_out(
     AT_DISPATCH_FLOAT_AND_BFLOAT16(
         input.scalar_type(), "two_shot_all_reduce", [&]() {
           DISPATCH_ALIGNMENTS_16_8_4(alignment, [&]() {
-            DISPATCH_WORLD_SIZES_NO_DEFAULT(symm_mem->get_world_size(), [&]() {
+            DISPATCH_TWO_SHOT_WORLD_SIZES(symm_mem->get_world_size(), [&]() {
               two_shot_all_reduce_kernel<
                   scalar_t,
                   k_alignment,
@@ -1119,7 +1138,7 @@ at::Tensor reduce_scatter_out(
     AT_DISPATCH_FLOAT_AND_BFLOAT16(
         input.scalar_type(), "two_shot_all_reduce", [&]() {
           DISPATCH_ALIGNMENTS_16_8_4(alignment, [&]() {
-            DISPATCH_WORLD_SIZES_NO_DEFAULT(symm_mem->get_world_size(), [&]() {
+            DISPATCH_TWO_SHOT_WORLD_SIZES(symm_mem->get_world_size(), [&]() {
               two_shot_all_reduce_kernel<
                   scalar_t,
                   k_alignment,

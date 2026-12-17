@@ -2901,6 +2901,48 @@ class SymmMemCollectiveTest(MultiProcContinuousTest):
             self.assertTrue(t[shift + numel :].eq(0).all().item())
             self._verify_all_reduce_result(inp, res if inplace else out)
 
+    @skip_if_lt_x_gpu(3)
+    @skipIf(not torch.version.cuda, "Runtime-rank two-shot kernels are CUDA-only")
+    def test_two_shot_collectives_three_ranks(self) -> None:
+        self._init_process()
+        group = dist.new_group([0, 1, 2])
+        if self.rank >= 3:
+            return
+
+        # Exercise an all-reduce whose final aligned vector belongs to a
+        # partial rank partition. Reset the input after all-reduce because
+        # the out variant uses it as scratch space.
+        for dtype in (torch.float32, torch.bfloat16):
+            storage = symm_mem.empty(64, dtype=dtype, device=self.device).zero_()
+            symm_mem.rendezvous(storage, group=group)
+            vector = 16 // storage.element_size()
+            inp = storage[vector : 5 * vector].fill_(self.rank + 1)
+            out = torch.empty_like(inp)
+            torch.ops.symm_mem.two_shot_all_reduce_out(
+                inp, "sum", group.group_name, out
+            )
+            self.assertEqual(out, torch.full_like(out, 6))
+            self.assertEqual(storage[:vector], torch.zeros_like(storage[:vector]))
+            self.assertEqual(
+                storage[5 * vector :], torch.zeros_like(storage[5 * vector :])
+            )
+
+            for split_last_dim in (False, True):
+                inp = storage[: 6 * vector]
+                if split_last_dim:
+                    inp = inp.view(2, 3 * vector)
+                inp.copy_(
+                    torch.arange(inp.numel(), device=self.device).reshape_as(inp)
+                )
+                inp.add_(self.rank)
+                expected = (inp - self.rank) * 3 + 3
+                expected = expected.chunk(3, dim=-1)[self.rank].contiguous()
+                out = torch.empty_like(expected)
+                torch.ops.symm_mem.reduce_scatter_out(
+                    inp, group.group_name, split_last_dim, out
+                )
+                self.assertEqual(out, expected)
+
     def _verify_all_reduce_result(self, inp, res):
         gathered_res = all_gather_single(res, 0, "0").view(self.world_size, -1)
         # Verify that the results across ranks are identical
