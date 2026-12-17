@@ -3019,15 +3019,26 @@ class SymmMemCollectiveTest(MultiProcContinuousTest):
         out_size = res.shape[0] // self.world_size
         out = torch.empty(out_size, dtype=dtype, device=self.device)
         torch.ops.symm_mem.reduce_scatter_out(res, group_name, False, out)
-        res = t[:48]
-        out_size = res.shape[0] // self.world_size
-        out = torch.empty(out_size, dtype=dtype, device=self.device)
-        with self.assertRaisesRegex(RuntimeError, "divisible"):
-            torch.ops.symm_mem.reduce_scatter_out(res, group_name, False, out)
-        res = t[: 2 * 48].view(2, 48)
-        out = torch.empty(2, 48 // self.world_size, dtype=dtype, device=self.device)
-        with self.assertRaisesRegex(RuntimeError, "divisible"):
-            torch.ops.symm_mem.reduce_scatter_out(res, group_name, True, out)
+        # Twelve BF16 elements per rank require an 8-byte vector even
+        # though the full input is 16-byte aligned.
+        shard_width = 12
+        width = shard_width * self.world_size
+        for split_last_dim in (False, True):
+            shape = (2, width) if split_last_dim else (width,)
+            out_shape = (2, shard_width) if split_last_dim else (shard_width,)
+            res = t[: (2 * width if split_last_dim else width)].view(shape).fill_(self.rank + 1)
+            out = torch.empty(out_shape, dtype=dtype, device=self.device)
+            if torch.version.hip:
+                with self.assertRaisesRegex(RuntimeError, "divisible"):
+                    torch.ops.symm_mem.reduce_scatter_out(
+                        res, group_name, split_last_dim, out
+                    )
+            else:
+                torch.ops.symm_mem.reduce_scatter_out(
+                    res, group_name, split_last_dim, out
+                )
+                expected = self.world_size * (self.world_size + 1) // 2
+                self.assertEqual(out, torch.full_like(out, expected))
 
     def _verify_reduce_scatter_result(self, inp, res):
         gathered_res = all_gather_single(res, 0, "0").view(self.world_size, *res.shape)
