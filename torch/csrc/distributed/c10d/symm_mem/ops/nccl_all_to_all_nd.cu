@@ -1,3 +1,8 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/macros/Macros.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
@@ -132,6 +137,150 @@ __global__ void all_to_all_lsa_kernel(
   bar.sync(coop, cuda::memory_order_release);
 }
 
+namespace {
+
+constexpr int kMaxGeneralDimensions = 8;
+
+// Local extents describe a single peer's contribution to the output. The
+// innermost axes below both exchanged axes are represented as one byte run.
+struct AllToAllAxesPlan {
+  int dimensions = 0;
+  uint64_t extents[kMaxGeneralDimensions]{};
+  uint64_t src_strides[kMaxGeneralDimensions]{};
+  uint64_t dst_strides[kMaxGeneralDimensions]{};
+  uint64_t run_bytes = 0;
+  uint64_t payload_bytes = 0;
+  uint64_t peer_stride_bytes = 0;
+  uint64_t rank_offset_bytes = 0;
+};
+
+AllToAllAxesPlan make_axes_plan(
+    const at::Tensor& input, const at::Tensor& output, int scatter_dim,
+    int gather_dim, int rank, int ranks, size_t buffer_size) {
+  TORCH_CHECK(input.is_contiguous() && output.is_contiguous(),
+              "nccl_all_to_all_nd: general axes require contiguous tensors");
+  TORCH_CHECK(input.dim() == output.dim() && input.dim() <= kMaxGeneralDimensions,
+              "nccl_all_to_all_nd: general axes require equal input and output ranks up to 8");
+  TORCH_CHECK(!input.is_alias_of(output),
+              "nccl_all_to_all_nd: input and output storage must not alias");
+  TORCH_CHECK(input.size(scatter_dim) % ranks == 0,
+              "nccl_all_to_all_nd: scatter dimension must be divisible by group size");
+  TORCH_CHECK(input.size(gather_dim) <= std::numeric_limits<int64_t>::max() / ranks,
+              "nccl_all_to_all_nd: gather dimension overflows");
+  const int64_t local_scatter = input.size(scatter_dim) / ranks;
+  for (const auto dim : c10::irange(input.dim())) {
+    const auto extent = dim == scatter_dim
+        ? local_scatter
+        : dim == gather_dim ? input.size(dim) * ranks : input.size(dim);
+    TORCH_CHECK(output.size(dim) == extent,
+                "nccl_all_to_all_nd: wrong output extent on axis ", dim,
+                " (expected ", extent, ", got ", output.size(dim), ")");
+  }
+
+  AllToAllAxesPlan plan;
+  if (input.numel() == 0) {
+    return plan;
+  }
+  const size_t element_bytes = input.element_size();
+  const size_t offset = input.storage_offset() * element_bytes;
+  TORCH_CHECK(offset <= buffer_size && input.nbytes() <= buffer_size - offset,
+              "nccl_all_to_all_nd: input view exceeds its symmetric buffer");
+  plan.dimensions = std::max(scatter_dim, gather_dim) + 1;
+  for (int dim = 0; dim < plan.dimensions; ++dim) {
+    plan.extents[dim] = dim == scatter_dim ? local_scatter : input.size(dim);
+    // A length-one axis always has coordinate zero, regardless of how
+    // PyTorch represents that axis's stride.
+    if (plan.extents[dim] > 1) {
+      plan.src_strides[dim] = input.stride(dim) * element_bytes;
+      plan.dst_strides[dim] = output.stride(dim) * element_bytes;
+    }
+  }
+  plan.run_bytes = element_bytes;
+  for (int dim = plan.dimensions; dim < input.dim(); ++dim) {
+    plan.run_bytes *= input.size(dim);
+  }
+  plan.payload_bytes = input.nbytes() / ranks;
+  plan.rank_offset_bytes = static_cast<uint64_t>(rank) * local_scatter *
+      input.stride(scatter_dim) * element_bytes;
+  if (ranks > 1) {
+    plan.peer_stride_bytes = static_cast<uint64_t>(input.size(gather_dim)) *
+        output.stride(gather_dim) * element_bytes;
+  }
+  return plan;
+}
+
+template <int CopyBytes>
+__global__ void all_to_all_lsa_axes_kernel(
+    ncclWindow_t window, uint64_t window_offset, char* out,
+    AllToAllAxesPlan plan, ncclDevComm devcomm) {
+  const ncclCoopCta coop{};
+  const int peer = blockIdx.x;
+  ncclLsaBarrierSession<ncclCoopCta> barrier{
+      coop, devcomm, ncclTeamLsa(devcomm), devcomm.lsaBarrier,
+      peer * gridDim.y + blockIdx.y};
+  barrier.sync(coop, cuda::memory_order_acquire);
+  const uint64_t units_per_run = plan.run_bytes / CopyBytes;
+  const uint64_t units_per_peer = plan.payload_bytes / CopyBytes;
+  const uint64_t thread = blockIdx.y * blockDim.x + threadIdx.x;
+  const uint64_t stride = gridDim.y * blockDim.x;
+  for (uint64_t index = thread; index < units_per_peer; index += stride) {
+    uint64_t remaining = index / units_per_run;
+    const uint64_t inner_byte = (index % units_per_run) * CopyBytes;
+    uint64_t src_offset = window_offset + plan.rank_offset_bytes + inner_byte;
+    uint64_t dst_offset = peer * plan.peer_stride_bytes + inner_byte;
+    for (int dim = plan.dimensions - 1; dim >= 0; --dim) {
+      const uint64_t coordinate = remaining % plan.extents[dim];
+      remaining /= plan.extents[dim];
+      src_offset += coordinate * plan.src_strides[dim];
+      dst_offset += coordinate * plan.dst_strides[dim];
+    }
+    const auto* src =
+        static_cast<const char*>(ncclGetLsaPointer(window, src_offset, peer));
+    if constexpr (CopyBytes == 16) {
+      auto data = at::native::memory::ld_vec<16>(src);
+      at::native::memory::st_vec<16>(out + dst_offset, data);
+    } else {
+      out[dst_offset] = *src;
+    }
+  }
+  barrier.sync(coop, cuda::memory_order_release);
+}
+
+void launch_general_axes(
+    const at::Tensor& input, at::Tensor& output, int scatter_dim, int gather_dim,
+    const std::string& group, NCCLSymmetricMemory& memory, ncclDevComm devcomm,
+    ncclWindow_t window, size_t window_offset, c10::cuda::CUDAStream stream) {
+  const int ranks = devcomm.nRanks;
+  const auto plan = make_axes_plan(
+      input, output, scatter_dim, gather_dim, devcomm.rank, ranks,
+      memory.get_buffer_size());
+  if (plan.payload_bytes == 0) {
+    return;
+  }
+  auto* dst = static_cast<char*>(output.data_ptr());
+  const bool vectorized =
+      (plan.run_bytes | window_offset | reinterpret_cast<uintptr_t>(dst)) % 16 == 0;
+  // Barriers require the same grid on every peer, even if different output
+  // pointers select different copy widths.
+  const auto ctas = std::min<uint64_t>(
+      1 + (plan.payload_bytes - 1) / (A2A_THREADS_PER_CTA * 16),
+      A2A_MAX_CTAS_PER_SLOT);
+  const dim3 grid(ranks, ctas);
+  GroupStreamGuard stream_guard(group);
+  if (vectorized) {
+    all_to_all_lsa_axes_kernel<16>
+        <<<grid, A2A_THREADS_PER_CTA, 0, stream>>>(
+            window, window_offset, dst, plan, devcomm);
+  } else {
+    all_to_all_lsa_axes_kernel<1>
+        <<<grid, A2A_THREADS_PER_CTA, 0, stream>>>(
+            window, window_offset, dst, plan, devcomm);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+} // namespace
+
 #endif // NCCL_HAS_DEVCOMM
 
 // Host entry point.  Validates arguments, builds the devcomm (cached), and
@@ -143,17 +292,28 @@ void nccl_all_to_all_nd(
     int64_t gather_dim,
     const std::string& group_name) {
 #ifdef NCCL_HAS_DEVCOMM
-  TORCH_CHECK(
-      input.stride(-1) == 1,
-      "nccl_all_to_all_nd: innermost dimension must be contiguous (stride[-1] == 1)");
-  const bool col_scatter =
-      (scatter_dim == 1 && gather_dim == 0);
-  const bool row_scatter =
-      (scatter_dim == 0 && gather_dim == 1);
-  TORCH_CHECK(
-      col_scatter || row_scatter,
-      "nccl_all_to_all_nd: unsupported (scatter_dim, gather_dim) = (", scatter_dim, ", ",
-      gather_dim, "); supported pairs are (1, 0) and (0, 1)");
+  TORCH_CHECK(input.dim() >= 2,
+              "nccl_all_to_all_nd: input must have at least two axes");
+  TORCH_CHECK(input.device() == out.device(),
+              "nccl_all_to_all_nd: input and output must be on the same device");
+  TORCH_CHECK(scatter_dim >= -input.dim() && scatter_dim < input.dim() &&
+                  gather_dim >= -input.dim() && gather_dim < input.dim(),
+              "nccl_all_to_all_nd: axes must be in range");
+  if (scatter_dim < 0) {
+    scatter_dim += input.dim();
+  }
+  if (gather_dim < 0) {
+    gather_dim += input.dim();
+  }
+  TORCH_CHECK(scatter_dim != gather_dim,
+              "nccl_all_to_all_nd: scatter and gather axes must differ");
+  const bool col_scatter = scatter_dim == 1 && gather_dim == 0;
+  const bool row_scatter = scatter_dim == 0 && gather_dim == 1;
+  const bool legacy_layout = input.dim() <= 3 && (col_scatter || row_scatter);
+  if (legacy_layout) {
+    TORCH_CHECK(input.stride(-1) == 1,
+                "nccl_all_to_all_nd: innermost dimension must have stride 1");
+  }
 
   auto symm_mem = c10d::symmetric_memory::rendezvous(input, group_name);
   TORCH_CHECK(
@@ -207,6 +367,11 @@ void nccl_all_to_all_nd(
   const size_t tensor_leading_offset =
       window_base_offset +
       static_cast<size_t>(input.storage_offset()) * static_cast<size_t>(esize);
+  if (!legacy_layout) {
+    launch_general_axes(input, out, scatter_dim, gather_dim, group_name,
+                        *nccl_hdl, devcomm, window, tensor_leading_offset, stream);
+    return;
+  }
   TORCH_CHECK(
       tensor_leading_offset % 16 == 0,
       "nccl_all_to_all_nd: tensor byte offset within the symmetric window must be 16-byte aligned");

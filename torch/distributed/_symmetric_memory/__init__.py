@@ -2745,8 +2745,13 @@ def all_to_all_nd(
 
     Permute-free all-to-all: shards along ``scatter_dim`` of ``input`` are exchanged
     so each rank receives one shard per peer; results are laid out along ``gather_dim``
-    of ``out``. Supported pairs are ``(scatter_dim=1, gather_dim=0)`` and
-    ``(scatter_dim=0, gather_dim=1)``.
+    of ``out``. For ordinary contiguous tensors with up to eight dimensions,
+    scatter and gather may be any distinct axes. Negative axes are relative to
+    the input rank. The output shape divides the scatter extent by the group
+    size and multiplies the gather extent by it.
+
+    The following legacy layouts are also supported for 2-D and 3-D inputs
+    on the first two axes.
 
     For ``scatter_dim=1``, ``gather_dim=0`` (let ``G`` be the group size): ``input`` is
     ``[rows, G * local_cols]`` or equivalently ``[rows, G, local_cols]``;
@@ -2764,10 +2769,11 @@ def all_to_all_nd(
         input (Tensor): For ``(scatter_dim=1, gather_dim=0)``, 2-D ``[rows, G*local_cols]`` or
             3-D ``[rows, G, local_cols]`` in symmetric memory (innermost dimension contiguous).
             For ``(scatter_dim=0, gather_dim=1)``, 2-D ``[G*local_rows, cols]`` or 3-D
-            ``[G, local_rows, cols]`` (same layout).
-        out (Tensor): Contiguous buffer (see shapes above; 2-D allowed where noted).
-        scatter_dim (int): ``0`` or ``1`` — dimension along which the input is partitioned.
-        gather_dim (int): ``0`` or ``1`` — dimension along which peer chunks are
+            ``[G, local_rows, cols]`` (same layout). The general path requires
+            a contiguous symmetric-memory tensor.
+        out (Tensor): Contiguous buffer with the exchanged shape or a legacy layout above.
+        scatter_dim (int): Axis along which the input is partitioned.
+        gather_dim (int): Axis along which peer chunks are
             concatenated in ``out``.
         group (str): The name of the ``ProcessGroup`` to perform the operation on.
     """
