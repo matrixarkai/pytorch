@@ -11,6 +11,9 @@ namespace c10d::nccl_extension {
 
 TORCH_API bool is_nccl_symmem_available();
 
+/* Tensor-view RMA uses the same storage offset, sizes, strides and dtype
+ * on both peers. Only elements in the view are transferred. The caller
+ * is responsible for synchronization and matching symmetric buffers. */
 TORCH_API void nccl_put(
     at::Tensor& tensor,
     const int64_t peer,
