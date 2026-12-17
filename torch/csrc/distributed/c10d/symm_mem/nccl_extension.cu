@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <limits>
+#include <type_traits>
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/IntegerDivider.h>
 #include <c10/util/SmallVector.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
@@ -98,6 +101,8 @@ constexpr size_t kMaxRmaDimensions = 16;
 struct RmaLayout {
   size_t size[kMaxRmaDimensions]{};
   size_t stride[kMaxRmaDimensions]{};
+  c10::IntDivider<unsigned int> dividers[kMaxRmaDimensions]{};
+  bool fast_index = false;
   size_t dimensions = 0;
   size_t elements = 0;
   size_t element_bytes = 0;
@@ -156,7 +161,80 @@ RmaLayout make_rma_layout(const at::Tensor& tensor) {
     ++layout.dimensions;
   }
   layout.span_bytes = span * layout.element_bytes;
+  // IntDivider's multiply-high implementation requires inputs no larger than
+  // INT32_MAX. An element's intermediate coordinates cannot exceed the span.
+  if (span <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+      span != layout.elements) {
+    layout.fast_index = true;
+    for (size_t dim = 0; dim < layout.dimensions; ++dim) {
+      layout.dividers[dim] =
+          c10::IntDivider<unsigned int>(layout.size[dim]);
+    }
+  }
   return layout;
+}
+
+template <bool Fast>
+__device__ size_t get_strided_offset(const RmaLayout& layout, size_t index) {
+  using Index = std::conditional_t<Fast, unsigned int, size_t>;
+  Index remaining = static_cast<Index>(index);
+  Index offset = 0;
+  for (size_t dim = 0; dim < layout.dimensions; ++dim) {
+    if constexpr (Fast) {
+      const auto dm = layout.dividers[dim].divmod(remaining);
+      offset += dm.mod * static_cast<Index>(layout.stride[dim]);
+      remaining = dm.div;
+    } else {
+      offset += (remaining % layout.size[dim]) * layout.stride[dim];
+      remaining /= layout.size[dim];
+    }
+  }
+  return static_cast<size_t>(offset) * layout.element_bytes;
+}
+
+template <bool Fast, int ElementBytes>
+__device__ void copy_strided_elements(
+    const char* src, char* dst, const RmaLayout& layout, size_t tid,
+    size_t grid_stride) {
+  for (size_t index = tid; index < layout.elements; index += grid_stride) {
+    const auto offset = get_strided_offset<Fast>(layout, index);
+    if constexpr (ElementBytes >= 4) {
+      auto value = at::native::memory::ld_vec<ElementBytes>(src + offset);
+      at::native::memory::st_vec<ElementBytes>(dst + offset, value);
+    } else if constexpr (ElementBytes == 2) {
+      *reinterpret_cast<uint16_t*>(dst + offset) =
+          *reinterpret_cast<const uint16_t*>(src + offset);
+    } else if constexpr (ElementBytes == 1) {
+      dst[offset] = src[offset];
+    } else {
+      for (size_t byte = 0; byte < layout.element_bytes; ++byte) {
+        dst[offset + byte] = src[offset + byte];
+      }
+    }
+  }
+}
+
+template <bool Fast>
+__device__ void copy_strided_view(
+    const char* src, char* dst, const RmaLayout& layout, size_t tid,
+    size_t grid_stride) {
+  // The storage base and offset are aligned to element size for tensors with
+  // the same layout. Guard the word path for externally supplied storage.
+  const auto address_bits =
+      reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst);
+  if (layout.element_bytes == 16 && address_bits % 16 == 0) {
+    copy_strided_elements<Fast, 16>(src, dst, layout, tid, grid_stride);
+  } else if (layout.element_bytes == 8 && address_bits % 8 == 0) {
+    copy_strided_elements<Fast, 8>(src, dst, layout, tid, grid_stride);
+  } else if (layout.element_bytes == 4 && address_bits % 4 == 0) {
+    copy_strided_elements<Fast, 4>(src, dst, layout, tid, grid_stride);
+  } else if (layout.element_bytes == 2 && address_bits % 2 == 0) {
+    copy_strided_elements<Fast, 2>(src, dst, layout, tid, grid_stride);
+  } else if (layout.element_bytes == 1) {
+    copy_strided_elements<Fast, 1>(src, dst, layout, tid, grid_stride);
+  } else {
+    copy_strided_elements<Fast, 0>(src, dst, layout, tid, grid_stride);
+  }
 }
 
 __device__ void copy_rma_view(
@@ -167,19 +245,10 @@ __device__ void copy_rma_view(
   }
   if (layout.span_bytes == layout.elements * layout.element_bytes) {
     copy_bytes_vec16(src, dst, layout.span_bytes, tid, grid_stride);
-    return;
-  }
-  for (size_t index = tid; index < layout.elements; index += grid_stride) {
-    size_t remaining = index;
-    size_t offset = 0;
-    for (size_t dim = 0; dim < layout.dimensions; ++dim) {
-      offset += (remaining % layout.size[dim]) * layout.stride[dim];
-      remaining /= layout.size[dim];
-    }
-    offset *= layout.element_bytes;
-    for (size_t byte = 0; byte < layout.element_bytes; ++byte) {
-      dst[offset + byte] = src[offset + byte];
-    }
+  } else if (layout.fast_index) {
+    copy_strided_view<true>(src, dst, layout, tid, grid_stride);
+  } else {
+    copy_strided_view<false>(src, dst, layout, tid, grid_stride);
   }
 }
 
