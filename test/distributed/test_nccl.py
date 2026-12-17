@@ -920,26 +920,32 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_symmetric_memory_device_API
     @skip_if_lt_x_gpu(2)
-    def test_nccl_symmem_rma_views(self):
+    @parametrize(
+        "dtype", [torch.int8, torch.float16, torch.int32, torch.int64, torch.complex128]
+    )
+    def test_nccl_symmem_rma_views(self, dtype):
         symm_mem.set_backend("NCCL")
         torch.cuda.set_device(self.rank)
         c10d.all_reduce(torch.ones(1, device=self.device))
         group = c10d.group.WORLD.group_name
         ops = torch.ops.symm_mem
 
-        base = symm_mem.empty((129, 137), dtype=torch.int32, device=self.device)
+        base = symm_mem.empty((129, 137), dtype=dtype, device=self.device)
         symm_mem.rendezvous(base, group=group)
-        initial = torch.arange(
-            base.numel(), dtype=base.dtype, device=self.device
-        ).view_as(base)
-        base.copy_(initial + 100_000 * self.rank)
+        initial = (
+            torch.arange(base.numel(), device=self.device)
+            .remainder(47)
+            .to(dtype=dtype)
+            .view_as(base)
+        )
+        base.copy_(initial + 64 * self.rank)
 
         # Use a transpose of a stepped crop. Both peers expose the same
         # layout, with a nonzero storage offset and gaps between elements.
         view = base[1:128:2, 3:134:3].transpose(0, 1)
         expected = initial.clone()
         if self.rank == 0:
-            expected[1:128:2, 3:134:3].add_(100_000)
+            expected[1:128:2, 3:134:3].add_(64)
         c10d.barrier()
         if self.rank == 1:
             ops.nccl_put_with_signal(view, 4, 0, group)
@@ -949,25 +955,25 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
         c10d.barrier()
 
         # Pull an offset contiguous slice and check both sides of the slice.
-        base.copy_(initial + 100_000 * self.rank)
+        base.copy_(initial + 64 * self.rank)
         flat = base.view(-1)
         c10d.barrier()
         if self.rank == 0:
             ops.nccl_get(flat[3:812], 1, group)
             expected.copy_(initial)
-            expected.view(-1)[3:812].add_(100_000)
+            expected.view(-1)[3:812].add_(64)
             self.assertEqual(base, expected)
         c10d.barrier()
 
         # Exercise the unsignaled strided put independently of the wait API.
-        base.copy_(initial + 100_000 * self.rank)
+        base.copy_(initial + 64 * self.rank)
         c10d.barrier()
         if self.rank == 1:
             ops.nccl_put(view, 0, group)
         c10d.barrier()
         if self.rank == 0:
             expected.copy_(initial)
-            expected[1:128:2, 3:134:3].add_(100_000)
+            expected[1:128:2, 3:134:3].add_(64)
             self.assertEqual(base, expected)
         c10d.barrier()
 
