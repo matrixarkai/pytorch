@@ -317,6 +317,10 @@ class PostHookArgs:
     group: ProcessGroup | None
     window: Window | None
 
+def _checkpoint_read_windows(
+    ranges: list[tuple[int, int]], max_bytes: int
+) -> list[int]: ...
+
 class _CheckpointReadCursor:
     def next_batch(self, max_records: int) -> list[int]: ...
 

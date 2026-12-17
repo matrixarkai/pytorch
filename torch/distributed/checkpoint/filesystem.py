@@ -915,6 +915,53 @@ class FileSystemReader(StorageReader):
             )
         return target_tensor
 
+    def _read_file_items(
+        self, stream: IO[bytes], requests: list[ReadItem]
+    ) -> Iterator[tuple[ReadItem, Tensor | io.BytesIO]]:
+        # Keep custom reader slicing on its existing path.
+        plan_windows = getattr(
+            getattr(torch._C, "_distributed_c10d", None),
+            "_checkpoint_read_windows",
+            None,
+        )
+        if plan_windows is None or type(self) is not FileSystemReader:
+            for req in requests:
+                yield req, self._load_item(
+                    req, self._slice_file(stream, self.storage_data[req.storage_index])
+                )
+            return
+
+        # Bound both the native metadata batch and the read buffer. Decode and
+        # commit in the original per-file order, including overlapping writes.
+        for chunk_start in range(0, len(requests), 128):
+            chunk = requests[chunk_start : chunk_start + 128]
+            entries = [self.storage_data[req.storage_index] for req in chunk]
+            ranges = [
+                (entry.offset, entry.length if not entry.transform_descriptors else 0)
+                for entry in entries
+            ]
+            start = 0
+            for stop in plan_windows(ranges, 4 * 1024 * 1024):
+                window = None
+                offset = entries[start].offset
+                if stop - start > 1:
+                    end = max(
+                        entry.offset + entry.length for entry in entries[start:stop]
+                    )
+                    stream.seek(offset)
+                    window = memoryview(stream.read(end - offset))
+                    if len(window) != end - offset:
+                        window = None
+                for i in range(start, stop):
+                    req, entry = chunk[i], entries[i]
+                    if window is None:
+                        item_stream = self._slice_file(stream, entry)
+                    else:
+                        begin = entry.offset - offset
+                        item_stream = io.BytesIO(window[begin : begin + entry.length])
+                    yield req, self._load_item(req, item_stream)
+                start = stop
+
     def read_data(self, plan: LoadPlan, planner: LoadPlanner) -> Future[None]:
         # group requests by file
         per_file: dict[str, list[ReadItem]] = {}
@@ -926,11 +973,7 @@ class FileSystemReader(StorageReader):
         for relative_path, reqs in per_file.items():
             new_path = self.fs.concat_path(self.path, relative_path)
             with self.fs.create_stream(new_path, "rb") as stream:
-                # TODO sort by offset and cache the reading
-                for req in reqs:
-                    item_md = self.storage_data[req.storage_index]
-                    file_slice = self._slice_file(stream, item_md)
-                    item = self._load_item(req, file_slice)
+                for req, item in self._read_file_items(stream, reqs):
                     if req.type == LoadItemType.BYTE_IO:
                         planner.load_bytes(req, cast(io.BytesIO, item))
                     else:

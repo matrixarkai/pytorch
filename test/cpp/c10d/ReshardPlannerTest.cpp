@@ -1,3 +1,4 @@
+#include <torch/csrc/distributed/c10d/checkpoint/ReadWindows.hpp>
 #include <torch/csrc/distributed/c10d/checkpoint/ReshardPlanner.hpp>
 
 #include <gtest/gtest.h>
@@ -107,6 +108,20 @@ TEST(NativeReshardPlannerTest, PrunesNestedChunksThatShareACenter) {
   }
   EXPECT_EQ(*plan, expected);
   EXPECT_LE(statistics.candidateBoxes, 5 * 8);
+}
+
+TEST(NativeReshardPlannerTest, ReadWindowsPreserveOrderAndBoundPrefetch) {
+  const std::vector<std::pair<int64_t, int64_t>> ranges{
+      {3, 4}, {6, 1}, {7, 5}, {2, 2}, {99, 3}};
+  EXPECT_EQ(checkpointReadWindows(ranges, 9), (std::vector<size_t>{3, 4, 5}));
+
+  const std::vector<std::pair<int64_t, int64_t>> oversized{
+      {0, 9}, {9, 1}, {10, 1}};
+  EXPECT_EQ(checkpointReadWindows(oversized, 4), (std::vector<size_t>{1, 3}));
+
+  const std::vector<std::pair<int64_t, int64_t>> invalid{
+      {std::numeric_limits<int64_t>::max(), 1}, {0, 0}};
+  EXPECT_EQ(checkpointReadWindows(invalid, 4), (std::vector<size_t>{1, 2}));
 }
 
 } // namespace
