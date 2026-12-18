@@ -2745,10 +2745,14 @@ def all_to_all_nd(
 
     Permute-free all-to-all: shards along ``scatter_dim`` of ``input`` are exchanged
     so each rank receives one shard per peer; results are laid out along ``gather_dim``
-    of ``out``. For ordinary contiguous tensors with up to eight dimensions,
+    of ``out``. For tensors with up to eight dimensions,
     scatter and gather may be any distinct axes. Negative axes are relative to
     the input rank. The output shape divides the scatter extent by the group
     size and multiplies the gather extent by it.
+
+    The general path accepts non-overlapping positive-stride views. All
+    ranks must expose matching input shapes, strides, dtypes and storage
+    offsets in symmetric memory. Output strides may differ by rank.
 
     The following legacy layouts are also supported for 2-D and 3-D inputs
     on the first two axes.
@@ -2770,8 +2774,8 @@ def all_to_all_nd(
             3-D ``[rows, G, local_cols]`` in symmetric memory (innermost dimension contiguous).
             For ``(scatter_dim=0, gather_dim=1)``, 2-D ``[G*local_rows, cols]`` or 3-D
             ``[G, local_rows, cols]`` (same layout). The general path requires
-            a contiguous symmetric-memory tensor.
-        out (Tensor): Contiguous buffer with the exchanged shape or a legacy layout above.
+            a symmetric-memory tensor or supported view of one.
+        out (Tensor): Buffer with the exchanged shape or a legacy layout above.
         scatter_dim (int): Axis along which the input is partitioned.
         gather_dim (int): Axis along which peer chunks are
             concatenated in ``out``.
