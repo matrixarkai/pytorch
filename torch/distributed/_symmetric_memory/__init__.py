@@ -2739,23 +2739,27 @@ def all_to_all_nd(
     gather_dim: int,
     *,
     group: str,
+    scatter_sizes: Sequence[int] | None = None,
 ) -> None:
     r"""
-    all_to_all_nd(input, out, scatter_dim, gather_dim, *, group) -> None
+    all_to_all_nd(input, out, scatter_dim, gather_dim, *, group, scatter_sizes=None) -> None
 
     Permute-free all-to-all: shards along ``scatter_dim`` of ``input`` are exchanged
     so each rank receives one shard per peer; results are laid out along ``gather_dim``
     of ``out``. For tensors with up to eight dimensions,
     scatter and gather may be any distinct axes. Negative axes are relative to
     the input rank. The output shape divides the scatter extent by the group
-    size and multiplies the gather extent by it.
+    size and multiplies the gather extent by it when scatter_sizes is omitted.
+    With scatter_sizes, each rank reads the same slice from every peer, and
+    its output scatter extent is the entry for that rank. Every rank must
+    supply the same sequence, including zero-size slices.
 
     The general path accepts non-overlapping positive-stride views. All
     ranks must expose matching input shapes, strides, dtypes and storage
     offsets in symmetric memory. Output strides may differ by rank.
 
     The following legacy layouts are also supported for 2-D and 3-D inputs
-    on the first two axes.
+    on the first two axes when scatter_sizes is omitted.
 
     For ``scatter_dim=1``, ``gather_dim=0`` (let ``G`` be the group size): ``input`` is
     ``[rows, G * local_cols]`` or equivalently ``[rows, G, local_cols]``;
@@ -2780,11 +2784,14 @@ def all_to_all_nd(
         gather_dim (int): Axis along which peer chunks are
             concatenated in ``out``.
         group (str): The name of the ``ProcessGroup`` to perform the operation on.
+        scatter_sizes (Sequence[int] | None): Nonnegative extent per group rank.
+            The sequence must sum to the input scatter extent. An explicit
+            sequence selects the general layout, including for 2-D tensors.
     """
     backend = get_backend(input.device)
     if backend == "NCCL":
         torch.ops.symm_mem.nccl_all_to_all_nd(
-            input, out, scatter_dim, gather_dim, group
+            input, out, scatter_dim, gather_dim, group, scatter_sizes
         )
     else:
         raise NotImplementedError(f"all_to_all_nd: unsupported backend: {backend}")

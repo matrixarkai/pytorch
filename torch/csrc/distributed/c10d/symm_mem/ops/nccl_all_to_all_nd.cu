@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/macros/Macros.h>
@@ -151,6 +152,7 @@ struct AllToAllAxesPlan {
   uint64_t dst_strides[kMaxGeneralDimensions]{};
   uint64_t run_bytes = 0;
   uint64_t payload_bytes = 0;
+  uint64_t largest_payload_bytes = 0;
   uint64_t peer_stride_bytes = 0;
   uint64_t rank_offset_bytes = 0;
 };
@@ -199,18 +201,58 @@ void check_axes_storage(
   }
 }
 
+struct ScatterSlice {
+  int64_t offset;
+  int64_t length;
+  int64_t largest;
+};
+
+ScatterSlice resolve_scatter_slice(
+    int64_t extent, int rank, int ranks,
+    std::optional<at::IntArrayRef> scatter_sizes) {
+  if (!scatter_sizes) {
+    TORCH_CHECK(
+        extent % ranks == 0,
+        "nccl_all_to_all_nd: scatter dimension must be divisible by group size");
+    const auto length = extent / ranks;
+    return {rank * length, length, length};
+  }
+
+  TORCH_CHECK(
+      scatter_sizes->size() == static_cast<size_t>(ranks),
+      "nccl_all_to_all_nd: scatter_sizes must give one extent per rank");
+  ScatterSlice slice{};
+  int64_t total = 0;
+  for (int peer = 0; peer < ranks; ++peer) {
+    const int64_t length = (*scatter_sizes)[peer];
+    TORCH_CHECK(
+        length >= 0 && length <= extent - total,
+        "nccl_all_to_all_nd: scatter_sizes must be nonnegative and fit the scatter extent");
+    if (peer == rank) {
+      slice.offset = total;
+      slice.length = length;
+    }
+    total += length;
+    slice.largest = std::max(slice.largest, length);
+  }
+  TORCH_CHECK(
+      total == extent,
+      "nccl_all_to_all_nd: scatter_sizes must sum to the scatter extent");
+  return slice;
+}
+
 AllToAllAxesPlan make_axes_plan(
     const at::Tensor& input, const at::Tensor& output, int scatter_dim,
-    int gather_dim, int rank, int ranks, size_t buffer_size) {
+    int gather_dim, int rank, int ranks, size_t buffer_size,
+    std::optional<at::IntArrayRef> scatter_sizes) {
   TORCH_CHECK(input.dim() == output.dim() && input.dim() <= kMaxGeneralDimensions,
               "nccl_all_to_all_nd: general axes require equal input and output ranks up to 8");
   TORCH_CHECK(!input.is_alias_of(output),
               "nccl_all_to_all_nd: input and output storage must not alias");
-  TORCH_CHECK(input.size(scatter_dim) % ranks == 0,
-              "nccl_all_to_all_nd: scatter dimension must be divisible by group size");
   TORCH_CHECK(input.size(gather_dim) <= std::numeric_limits<int64_t>::max() / ranks,
               "nccl_all_to_all_nd: gather dimension overflows");
-  const int64_t local_scatter = input.size(scatter_dim) / ranks;
+  const auto slice = resolve_scatter_slice(input.size(scatter_dim), rank, ranks, scatter_sizes);
+  const int64_t local_scatter = slice.length;
   for (const auto dim : c10::irange(input.dim())) {
     const auto extent = dim == scatter_dim
         ? local_scatter
@@ -226,7 +268,9 @@ AllToAllAxesPlan make_axes_plan(
   }
   const size_t element_bytes = input.element_size();
   check_axes_storage(input, buffer_size, "input");
-  check_axes_storage(output, output.storage().nbytes(), "output");
+  if (local_scatter != 0) {
+    check_axes_storage(output, output.storage().nbytes(), "output");
+  }
 
   // Fold a trailing axis only if a full run is contiguous in both
   // operands. A transposed or stepped suffix remains a separate axis.
@@ -250,14 +294,20 @@ AllToAllAxesPlan make_axes_plan(
     // PyTorch represents that axis's stride.
     if (plan.extents[dim] > 1) {
       plan.src_strides[dim] = input.stride(dim) * element_bytes;
-      plan.dst_strides[dim] = output.stride(dim) * element_bytes;
+      if (local_scatter != 0) {
+        plan.dst_strides[dim] = output.stride(dim) * element_bytes;
+      }
     }
   }
   plan.run_bytes = run_elements * element_bytes;
-  plan.payload_bytes = input.nbytes() / ranks;
-  plan.rank_offset_bytes = static_cast<uint64_t>(rank) * local_scatter *
-      input.stride(scatter_dim) * element_bytes;
-  if (ranks > 1) {
+  const uint64_t bytes_per_slice_element = input.nbytes() / input.size(scatter_dim);
+  plan.payload_bytes = local_scatter * bytes_per_slice_element;
+  plan.largest_payload_bytes = slice.largest * bytes_per_slice_element;
+  if (local_scatter != 0) {
+    plan.rank_offset_bytes = static_cast<uint64_t>(slice.offset) *
+        input.stride(scatter_dim) * element_bytes;
+  }
+  if (ranks > 1 && local_scatter > 0) {
     plan.peer_stride_bytes = static_cast<uint64_t>(input.size(gather_dim)) *
         output.stride(gather_dim) * element_bytes;
   }
@@ -304,15 +354,16 @@ __global__ void all_to_all_lsa_axes_kernel(
 void launch_general_axes(
     const at::Tensor& input, at::Tensor& output, int scatter_dim, int gather_dim,
     const std::string& group, NCCLSymmetricMemory& memory, ncclDevComm devcomm,
-    ncclWindow_t window, size_t window_offset, c10::cuda::CUDAStream stream) {
+    ncclWindow_t window, size_t window_offset, c10::cuda::CUDAStream stream,
+    std::optional<at::IntArrayRef> scatter_sizes) {
   const int ranks = devcomm.nRanks;
   const auto plan = make_axes_plan(
       input, output, scatter_dim, gather_dim, devcomm.rank, ranks,
-      memory.get_buffer_size());
-  if (plan.payload_bytes == 0) {
+      memory.get_buffer_size(), scatter_sizes);
+  if (plan.largest_payload_bytes == 0) {
     return;
   }
-  auto* dst = static_cast<char*>(output.data_ptr());
+  auto* dst = plan.payload_bytes == 0 ? nullptr : static_cast<char*>(output.data_ptr());
   // A row's actual start includes both rank/peer offsets and the
   // selected coordinates of its remaining axes. Check all possible
   // offsets before choosing a copy width.
@@ -322,10 +373,10 @@ void launch_general_axes(
   for (int dim = 0; dim < plan.dimensions; ++dim) {
     alignment_bits |= plan.src_strides[dim] | plan.dst_strides[dim];
   }
-  // Barriers require the same grid on every peer, even if different output
-  // pointers select different copy widths.
+  // Use the largest receive slice to keep the CTA barrier grid identical.
+  // A zero-length receiver still signals availability of its input to peers.
   const auto ctas = std::min<uint64_t>(
-      1 + (plan.payload_bytes - 1) / (A2A_THREADS_PER_CTA * 16),
+      1 + (plan.largest_payload_bytes - 1) / (A2A_THREADS_PER_CTA * 16),
       A2A_MAX_CTAS_PER_SLOT);
   const dim3 grid(ranks, ctas);
   GroupStreamGuard stream_guard(group);
@@ -360,7 +411,8 @@ void nccl_all_to_all_nd(
     at::Tensor& out,
     int64_t scatter_dim,
     int64_t gather_dim,
-    const std::string& group_name) {
+    const std::string& group_name,
+    std::optional<at::IntArrayRef> scatter_sizes) {
 #ifdef NCCL_HAS_DEVCOMM
   TORCH_CHECK(input.dim() >= 2,
               "nccl_all_to_all_nd: input must have at least two axes");
@@ -381,7 +433,8 @@ void nccl_all_to_all_nd(
               "nccl_all_to_all_nd: scatter and gather axes must differ");
   const bool col_scatter = scatter_dim == 1 && gather_dim == 0;
   const bool row_scatter = scatter_dim == 0 && gather_dim == 1;
-  const bool legacy_layout = input.dim() <= 3 && (col_scatter || row_scatter);
+  const bool legacy_layout =
+      !scatter_sizes && input.dim() <= 3 && (col_scatter || row_scatter);
   if (legacy_layout) {
     TORCH_CHECK(out.is_contiguous(), "nccl_all_to_all_nd: out must be contiguous");
     TORCH_CHECK(input.stride(-1) == 1,
@@ -441,7 +494,8 @@ void nccl_all_to_all_nd(
       static_cast<size_t>(input.storage_offset()) * static_cast<size_t>(esize);
   if (!legacy_layout) {
     launch_general_axes(input, out, scatter_dim, gather_dim, group_name,
-                        *nccl_hdl, devcomm, window, tensor_leading_offset, stream);
+                        *nccl_hdl, devcomm, window, tensor_leading_offset, stream,
+                        scatter_sizes);
     return;
   }
   TORCH_CHECK(
