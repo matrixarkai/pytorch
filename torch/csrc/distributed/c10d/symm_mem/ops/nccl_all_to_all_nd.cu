@@ -12,6 +12,7 @@
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_extension.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_devcomm_manager.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/NCCLSymmetricMemory.hpp>
+#include <c10/util/SmallVector.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/distributed/c10d/symm_mem/GroupStreamGuard.hpp>
 
@@ -154,11 +155,53 @@ struct AllToAllAxesPlan {
   uint64_t rank_offset_bytes = 0;
 };
 
+void check_axes_storage(
+    const at::Tensor& tensor, uint64_t buffer_bytes, const char* role) {
+  TORCH_CHECK(
+      !tensor.is_conj() && !tensor.is_neg(),
+      "nccl_all_to_all_nd: ", role, " must use untransformed storage");
+  if (tensor.numel() == 0) {
+    return;
+  }
+
+  // Sort the active axes by physical stride. This accepts dense
+  // transposes and common stepped views while rejecting broadcasts and
+  // layouts for which non-overlap cannot be proved.
+  c10::SmallVector<int, kMaxGeneralDimensions> axes;
+  for (const auto dim : c10::irange(tensor.dim())) {
+    if (tensor.size(dim) > 1) {
+      axes.push_back(static_cast<int>(dim));
+    }
+  }
+  std::sort(axes.begin(), axes.end(), [&](int lhs, int rhs) {
+    return tensor.stride(lhs) < tensor.stride(rhs);
+  });
+
+  const uint64_t elements = buffer_bytes / tensor.element_size();
+  const uint64_t offset = tensor.storage_offset();
+  TORCH_CHECK(
+      offset < elements,
+      "nccl_all_to_all_nd: ", role, " starts outside its storage");
+  const uint64_t capacity = elements - offset;
+  uint64_t span = 1;
+  for (const int dim : axes) {
+    const int64_t step = tensor.stride(dim);
+    TORCH_CHECK(
+        step > 0 && static_cast<uint64_t>(step) >= span,
+        "nccl_all_to_all_nd: ", role,
+        " must be a non-overlapping positive-stride view");
+    const auto stride = static_cast<uint64_t>(step);
+    const auto last = static_cast<uint64_t>(tensor.size(dim) - 1);
+    TORCH_CHECK(
+        last <= (capacity - span) / stride,
+        "nccl_all_to_all_nd: ", role, " exceeds its storage span");
+    span += last * stride;
+  }
+}
+
 AllToAllAxesPlan make_axes_plan(
     const at::Tensor& input, const at::Tensor& output, int scatter_dim,
     int gather_dim, int rank, int ranks, size_t buffer_size) {
-  TORCH_CHECK(input.is_contiguous() && output.is_contiguous(),
-              "nccl_all_to_all_nd: general axes require contiguous tensors");
   TORCH_CHECK(input.dim() == output.dim() && input.dim() <= kMaxGeneralDimensions,
               "nccl_all_to_all_nd: general axes require equal input and output ranks up to 8");
   TORCH_CHECK(!input.is_alias_of(output),
@@ -182,10 +225,25 @@ AllToAllAxesPlan make_axes_plan(
     return plan;
   }
   const size_t element_bytes = input.element_size();
-  const size_t offset = input.storage_offset() * element_bytes;
-  TORCH_CHECK(offset <= buffer_size && input.nbytes() <= buffer_size - offset,
-              "nccl_all_to_all_nd: input view exceeds its symmetric buffer");
-  plan.dimensions = std::max(scatter_dim, gather_dim) + 1;
+  check_axes_storage(input, buffer_size, "input");
+  check_axes_storage(output, output.storage().nbytes(), "output");
+
+  // Fold a trailing axis only if a full run is contiguous in both
+  // operands. A transposed or stepped suffix remains a separate axis.
+  plan.dimensions = input.dim();
+  uint64_t run_elements = 1;
+  const int first_suffix_axis = std::max(scatter_dim, gather_dim) + 1;
+  while (plan.dimensions > first_suffix_axis) {
+    const int axis = plan.dimensions - 1;
+    const uint64_t extent = input.size(axis);
+    if (extent > 1 &&
+        (static_cast<uint64_t>(input.stride(axis)) != run_elements ||
+         static_cast<uint64_t>(output.stride(axis)) != run_elements)) {
+      break;
+    }
+    run_elements *= extent;
+    --plan.dimensions;
+  }
   for (int dim = 0; dim < plan.dimensions; ++dim) {
     plan.extents[dim] = dim == scatter_dim ? local_scatter : input.size(dim);
     // A length-one axis always has coordinate zero, regardless of how
@@ -195,10 +253,7 @@ AllToAllAxesPlan make_axes_plan(
       plan.dst_strides[dim] = output.stride(dim) * element_bytes;
     }
   }
-  plan.run_bytes = element_bytes;
-  for (int dim = plan.dimensions; dim < input.dim(); ++dim) {
-    plan.run_bytes *= input.size(dim);
-  }
+  plan.run_bytes = run_elements * element_bytes;
   plan.payload_bytes = input.nbytes() / ranks;
   plan.rank_offset_bytes = static_cast<uint64_t>(rank) * local_scatter *
       input.stride(scatter_dim) * element_bytes;
@@ -236,9 +291,9 @@ __global__ void all_to_all_lsa_axes_kernel(
     }
     const auto* src =
         static_cast<const char*>(ncclGetLsaPointer(window, src_offset, peer));
-    if constexpr (CopyBytes == 16) {
-      auto data = at::native::memory::ld_vec<16>(src);
-      at::native::memory::st_vec<16>(out + dst_offset, data);
+    if constexpr (CopyBytes >= 4) {
+      auto data = at::native::memory::ld_vec<CopyBytes>(src);
+      at::native::memory::st_vec<CopyBytes>(out + dst_offset, data);
     } else {
       out[dst_offset] = *src;
     }
@@ -258,8 +313,15 @@ void launch_general_axes(
     return;
   }
   auto* dst = static_cast<char*>(output.data_ptr());
-  const bool vectorized =
-      (plan.run_bytes | window_offset | reinterpret_cast<uintptr_t>(dst)) % 16 == 0;
+  // A row's actual start includes both rank/peer offsets and the
+  // selected coordinates of its remaining axes. Check all possible
+  // offsets before choosing a copy width.
+  uint64_t alignment_bits = plan.run_bytes | window_offset |
+      reinterpret_cast<uintptr_t>(dst) | plan.rank_offset_bytes |
+      plan.peer_stride_bytes;
+  for (int dim = 0; dim < plan.dimensions; ++dim) {
+    alignment_bits |= plan.src_strides[dim] | plan.dst_strides[dim];
+  }
   // Barriers require the same grid on every peer, even if different output
   // pointers select different copy widths.
   const auto ctas = std::min<uint64_t>(
@@ -267,8 +329,16 @@ void launch_general_axes(
       A2A_MAX_CTAS_PER_SLOT);
   const dim3 grid(ranks, ctas);
   GroupStreamGuard stream_guard(group);
-  if (vectorized) {
+  if (alignment_bits % 16 == 0) {
     all_to_all_lsa_axes_kernel<16>
+        <<<grid, A2A_THREADS_PER_CTA, 0, stream>>>(
+            window, window_offset, dst, plan, devcomm);
+  } else if (alignment_bits % 8 == 0) {
+    all_to_all_lsa_axes_kernel<8>
+        <<<grid, A2A_THREADS_PER_CTA, 0, stream>>>(
+            window, window_offset, dst, plan, devcomm);
+  } else if (alignment_bits % 4 == 0) {
+    all_to_all_lsa_axes_kernel<4>
         <<<grid, A2A_THREADS_PER_CTA, 0, stream>>>(
             window, window_offset, dst, plan, devcomm);
   } else {
@@ -294,6 +364,8 @@ void nccl_all_to_all_nd(
 #ifdef NCCL_HAS_DEVCOMM
   TORCH_CHECK(input.dim() >= 2,
               "nccl_all_to_all_nd: input must have at least two axes");
+  TORCH_CHECK(input.layout() == at::kStrided && out.layout() == at::kStrided,
+              "nccl_all_to_all_nd: input and output must be strided tensors");
   TORCH_CHECK(input.device() == out.device(),
               "nccl_all_to_all_nd: input and output must be on the same device");
   TORCH_CHECK(scatter_dim >= -input.dim() && scatter_dim < input.dim() &&
@@ -311,6 +383,7 @@ void nccl_all_to_all_nd(
   const bool row_scatter = scatter_dim == 0 && gather_dim == 1;
   const bool legacy_layout = input.dim() <= 3 && (col_scatter || row_scatter);
   if (legacy_layout) {
+    TORCH_CHECK(out.is_contiguous(), "nccl_all_to_all_nd: out must be contiguous");
     TORCH_CHECK(input.stride(-1) == 1,
                 "nccl_all_to_all_nd: innermost dimension must have stride 1");
   }
@@ -351,7 +424,6 @@ void nccl_all_to_all_nd(
       p <= A2A_MAX_SLOTS,
       "nccl_all_to_all_nd: group size (", p, ") exceeds maximum supported (", A2A_MAX_SLOTS, ")");
 
-  TORCH_CHECK(out.is_contiguous(), "nccl_all_to_all_nd: out must be contiguous");
   TORCH_CHECK(
       out.scalar_type() == input.scalar_type(),
       "nccl_all_to_all_nd: out must have the same dtype as input");

@@ -1320,6 +1320,58 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_nccl_version((2, 29, 0), "requires NCCL device communicators")
     @skip_if_lt_x_gpu(2)
+    @parametrize("axes", [(0, 3), (2, 0), (-1, 1)])
+    def test_all_to_all_strided_views(self, axes):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        scatter, gather = (d % 4 for d in axes)
+        shape = [3, 4, 5, 2]
+        shape[scatter] *= self.world_size
+        output_shape = shape.copy()
+        output_shape[scatter] //= self.world_size
+        output_shape[gather] *= self.world_size
+        n = math.prod(shape)
+
+        # Stepped last axis, storage offset, and outer transpose on input.
+        backing = symm_mem.empty(
+            (shape[1], shape[0], shape[2], 2 * shape[3] + 2),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        backing.fill_(-1)
+        symm_mem.rendezvous(backing, group=group)
+        inp = backing[..., 1:-1:2].transpose(0, 1)
+        ids = torch.arange(n, dtype=inp.dtype, device=self.device).view(shape)
+        inp.copy_(ids + self.rank * n)
+
+        # Step the output's first axis and transpose two different axes.
+        output_storage = torch.full(
+            (2 * output_shape[0] + 2, output_shape[2], output_shape[1], output_shape[3]),
+            -1, dtype=inp.dtype, device=self.device,
+        )
+        out = output_storage[1:-1:2].transpose(1, 2)
+        symm_mem.all_to_all_nd(inp, out, *axes, group=group)
+        expected = torch.cat(
+            [
+                (ids + peer * n).chunk(self.world_size, dim=scatter)[self.rank]
+                for peer in range(self.world_size)
+            ],
+            dim=gather,
+        )
+        reference = torch.full_like(output_storage, -1)
+        reference[1:-1:2].transpose(1, 2).copy_(expected)
+        self.assertEqual(output_storage, reference)
+
+        # Reject overlapping output on every peer before any CUDA launch.
+        broadcast_output = out[:1].expand_as(out)
+        with self.assertRaisesRegex(RuntimeError, "non-overlapping"):
+            symm_mem.all_to_all_nd(inp, broadcast_output, *axes, group=group)
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_nccl_version((2, 29, 0), "requires NCCL device communicators")
+    @skip_if_lt_x_gpu(2)
     @parametrize("axes", [(2, 0), (0, -1), (-1, 1)])
     def test_all_to_all_general_axes(self, axes):
         symm_mem.set_backend("NCCL")
