@@ -5365,7 +5365,9 @@ For uncoalesced inputs, summation order, rounding, and signed-zero handling can
 change the hash across devices or when duplicate entries are reordered. Implicit
 zeros and coordinate positions do not contribute to the XOR digest. Converting
 between dense and sparse layouts can change the hash if the conversion drops a
-negative zero or turns it into positive zero.
+negative zero or turns it into positive zero. Sparse CSR, CSC, BSR, and BSC
+tensors on CPU and CUDA hash the stored values directly. Compressed pointers
+and coordinates do not contribute.
 
 Args:
     {input}
@@ -5389,7 +5391,7 @@ dimension :attr:`dim` given by mode. If :attr:`dim` is a list of dimensions,
 reduce over all of them.
 
 .. note::
-    Sparse COO inputs require reducing all dimensions.
+    Sparse inputs require reducing all dimensions.
 
 {keepdim_details}
 

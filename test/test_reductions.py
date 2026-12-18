@@ -194,6 +194,53 @@ class TestReductionsDevice(TestCase):
         self.assertNotEqual(expected.item(), 0)
         self.assertEqual(torch.hash_tensor(grad), expected)
 
+    @skipMPS
+    @skipXPU
+    @parametrize(
+        "layout", [torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc]
+    )
+    def test_hash_tensor_sparse_compressed(self, device, layout):
+        dense = torch.tensor(
+            [[0, 1, 0, 0], [2, 0, 0, 0], [0, 0, 0, 0], [0, 0, 3, 4]],
+            device=device,
+            dtype=torch.float32,
+        )
+        options = (
+            {"blocksize": (2, 2)}
+            if layout in (torch.sparse_bsr, torch.sparse_bsc)
+            else {}
+        )
+        sparse = dense.to_sparse(layout=layout, **options)
+        expected = torch.hash_tensor(dense)
+        self.assertNotEqual(expected.item(), 0)
+        self.assertEqual(torch.hash_tensor(sparse), expected)
+
+        out = torch.empty(0, device=device, dtype=torch.uint64)
+        result = torch.hash_tensor(sparse, (0, 1), keepdim=True, out=out)
+        self.assertIs(result, out)
+        self.assertEqual(out, expected.reshape(1, 1))
+        with self.assertRaisesRegex(NotImplementedError, "requires reducing all dimensions"):
+            torch.hash_tensor(sparse, dim=0)
+
+    @skipMPS
+    @skipXPU
+    def test_hash_tensor_sparse_compressed_large_shape(self, device):
+        values = torch.tensor([3.0], device=device)
+        sparse = torch.sparse_csr_tensor(
+            torch.tensor([0, 1], device=device),
+            torch.tensor([(1 << 34) - 1], device=device),
+            values,
+            size=(1, 1 << 34),
+        )
+        self.assertEqual(torch.hash_tensor(sparse), torch.hash_tensor(values))
+
+    @skipMPS
+    @skipXPU
+    def test_hash_tensor_sparse_compressed_with_no_stored_values(self, device):
+        sparse = torch.zeros((2, 4), device=device).to_sparse_csr()
+        expected = torch.zeros((), device=device, dtype=torch.uint64)
+        self.assertEqual(torch.hash_tensor(sparse), expected)
+
     ###########################################################################
     # ReductionOpInfo unit tests
     ###########################################################################

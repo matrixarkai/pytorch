@@ -2234,7 +2234,7 @@ Tensor dist(const Tensor &self, const Tensor& other, const Scalar& p){
 
 enum class HashMode { XOR_SUM = 0 };
 
-Tensor hash_tensor_sparse_coo(
+Tensor hash_tensor_sparse(
     const Tensor& self,
     IntArrayRef dim,
     bool keepdim,
@@ -2247,14 +2247,14 @@ Tensor hash_tensor_sparse_coo(
       dim.empty() ||
           dim_list_to_bitset(dim, self.dim()).count() ==
               static_cast<size_t>(std::max<int64_t>(self.dim(), 1)),
-      "hash_tensor for sparse COO tensors requires reducing all dimensions");
+      "hash_tensor for sparse tensors requires reducing all dimensions");
   if (self.numel() == 0) {
     native::zero_numel_check_dims(self, dim, "hash_tensor");
   }
-  // XOR ignores implicit zeros. Coalesce first so duplicate coordinates are
-  // summed before their bit patterns participate in the reduction.
-  const auto coalesced = self.coalesce();
-  const auto values = coalesced.values();
+  // COO can contain duplicates. Compressed layouts have unique coordinates
+  // by construction, and any zero padding in stored blocks contributes zero
+  // to the XOR. Neither path needs to materialize the logical tensor.
+  const auto values = self.is_sparse() ? self.coalesce().values() : self.values();
   auto hash = values.numel() == 0
       ? at::zeros({}, values.options().dtype(at::kUInt64))
       : at::hash_tensor(values, {}, false, mode);
@@ -2264,7 +2264,7 @@ Tensor hash_tensor_sparse_coo(
   return hash;
 }
 
-Tensor& hash_tensor_sparse_coo_out(
+Tensor& hash_tensor_sparse_out(
     const Tensor& self,
     IntArrayRef dim,
     bool keepdim,
@@ -2273,7 +2273,7 @@ Tensor& hash_tensor_sparse_coo_out(
   TORCH_CHECK(out.scalar_type() == at::kUInt64, "Expected out dtype to be uint64, but got ", out.scalar_type());
   TORCH_CHECK(out.layout() == at::kStrided, "Expected out to have strided layout, but got ", out.layout());
   TORCH_CHECK(out.device() == self.device(), "Expected out on ", self.device(), ", but got ", out.device());
-  auto hash = hash_tensor_sparse_coo(self, dim, keepdim, mode);
+  auto hash = hash_tensor_sparse(self, dim, keepdim, mode);
   at::native::resize_output(out, hash.sizes());
   out.copy_(hash);
   return out;
