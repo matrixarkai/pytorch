@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include <c10/util/Exception.h>
+#include <c10/util/safe_numerics.h>
 
 namespace c10d {
 
@@ -87,7 +88,18 @@ int64_t HashStore::add(const std::string& key, int64_t i) {
   if (!value.empty()) {
     auto buf = reinterpret_cast<const char*>(value.data());
     auto len = value.size();
-    ti += std::stoll(std::string(buf, len));
+    int64_t existing = std::stoll(std::string(buf, len));
+    if (c10::add_overflows(ti, existing, &ti)) {
+      C10_THROW_ERROR(
+          DistStoreError,
+          "Store::add overflowed while adding ",
+          i,
+          " to existing value ",
+          existing,
+          " for key '",
+          key,
+          "'");
+    }
   }
 
   auto str = std::to_string(ti);

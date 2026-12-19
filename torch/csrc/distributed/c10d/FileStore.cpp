@@ -1,4 +1,5 @@
 #include <c10/util/error.h>
+#include <c10/util/safe_numerics.h>
 #include <torch/csrc/distributed/c10d/FileStore.hpp>
 
 #include <fcntl.h>
@@ -419,7 +420,18 @@ int64_t FileStore::addHelper(const std::string& key, int64_t i) {
   if (!value.empty()) {
     auto buf = reinterpret_cast<const char*>(value.data());
     auto len = value.size();
-    ti += std::stoll(std::string(buf, len));
+    int64_t existing = std::stoll(std::string(buf, len));
+    if (c10::add_overflows(ti, existing, &ti)) {
+      C10_THROW_ERROR(
+          DistStoreError,
+          "Store::add overflowed while adding ",
+          i,
+          " to existing value ",
+          existing,
+          " for key '",
+          key,
+          "'");
+    }
   }
   // Always seek to the end to write
   file.seek(0, SEEK_END);

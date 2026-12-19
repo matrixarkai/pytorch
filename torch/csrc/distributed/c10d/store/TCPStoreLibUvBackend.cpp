@@ -9,6 +9,7 @@
 
 #include <c10/util/Exception.h>
 #include <c10/util/irange.h>
+#include <c10/util/safe_numerics.h>
 #include <c10/util/thread_name.h>
 #include <fmt/format.h>
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
@@ -1680,7 +1681,20 @@ int64_t LibUVStoreDaemon::add(const std::string& key, int64_t addVal) {
     oldData = it->second;
     auto buf = reinterpret_cast<const char*>(it->second.data());
     auto len = it->second.size();
-    addVal += std::stoll(std::string(buf, len));
+    int64_t existing = std::stoll(std::string(buf, len));
+    int64_t result = 0;
+    if (c10::add_overflows(addVal, existing, &result)) {
+      C10D_THROW_ERROR(
+          DistStoreError,
+          "Store::add overflowed while adding ",
+          addVal,
+          " to existing value ",
+          existing,
+          " for key '",
+          key,
+          "'");
+    }
+    addVal = result;
   }
   auto addValStr = std::to_string(addVal);
   std::vector<uint8_t> newData =

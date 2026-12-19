@@ -167,6 +167,25 @@ class StoreTestBase:
     def test_append(self):
         self._test_append(self._create_store())
 
+    def _test_add_overflow(self, store):
+        # Regression test for https://github.com/pytorch/pytorch/issues/208078:
+        # Store::add used unchecked signed int64 addition, which silently
+        # wrapped around on overflow instead of raising. Adding 2**62 twice
+        # overflows an int64 (2**63 > INT64_MAX); the store must now raise
+        # DistStoreError instead of returning a wrapped-around negative value.
+        store.add("add_overflow_key", 2**62)
+        with self.assertRaisesRegex(DistStoreError, "overflow"):
+            store.add("add_overflow_key", 2**62)
+        # The value must be unchanged by the failed add.
+        self.assertEqual(b"4611686018427387904", store.get("add_overflow_key"))
+
+        # A normal, non-overflowing add on the same key still works.
+        store.add("add_overflow_key", 1)
+        self.assertEqual(b"4611686018427387905", store.get("add_overflow_key"))
+
+    def test_add_overflow(self):
+        self._test_add_overflow(self._create_store())
+
     def _create_store_or_skip_if_no_queues(self) -> dist.Store:
         store = self._create_store()
 
