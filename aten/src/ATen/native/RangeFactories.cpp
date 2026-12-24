@@ -160,6 +160,14 @@ Tensor& range_out(const Scalar& start, const Scalar& end, const Scalar& step, Te
 
     arange_check_bounds(start, end, step);
 
+    // arange_check_bounds only validates step's double representation is
+    // nonzero. For an integral result dtype, accscalar_t is itself
+    // integral, so a small but nonzero step (e.g. 1e-6) can truncate to 0
+    // here even though it passed that check, causing a division by zero
+    // below. arange_out's compute_arange_size guards against the same
+    // truncation for its int64 branch; do the same here.
+    TORCH_CHECK_VALUE(xstep != 0, "step must be nonzero");
+
     int64_t size = static_cast<int64_t>(((xend - xstart) / xstep) + 1);
     if (result.numel() != size) {
       result.resize_({size});

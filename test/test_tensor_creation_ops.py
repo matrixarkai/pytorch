@@ -2290,6 +2290,25 @@ class TestTensorCreation(TestCase):
             torch.range(0, 10, device=device)
             self.assertEqual(len(w), 1)
 
+    @dtypes(torch.int8, torch.int16, torch.int32, torch.int64)
+    def test_range_nonzero_step_truncated_to_zero_raises(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/186233:
+        # torch.range casts `step` to an accumulator type derived from the
+        # output dtype before dividing by it. For an integral output dtype,
+        # that accumulator type is itself integral, so a step like 1e-6 (a
+        # genuinely nonzero double) truncates to integer 0, and the size
+        # computation divides by zero. It must raise instead of crashing.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the deprecation warning from torch.range
+            with self.assertRaisesRegex(ValueError, "step must be nonzero"):
+                torch.range(0.0, 20.0, 1e-6, device=device, dtype=dtype)
+
+        # A step that is nonzero even after truncation must keep working.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = torch.range(0, 20, 2, device=device, dtype=dtype)
+        self.assertEqual(res, torch.arange(0, 21, 2, device=device, dtype=dtype))
+
     # TODO: this test should be updated
     def test_arange(self, device):
         res = torch.tensor(range(10000), device=device)
