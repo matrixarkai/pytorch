@@ -219,8 +219,38 @@ class TestReductionsDevice(TestCase):
         result = torch.hash_tensor(sparse, (0, 1), keepdim=True, out=out)
         self.assertIs(result, out)
         self.assertEqual(out, expected.reshape(1, 1))
-        with self.assertRaisesRegex(NotImplementedError, "requires reducing all dimensions"):
+        with self.assertRaisesRegex(NotImplementedError, "requires reducing both sparse dimensions"):
             torch.hash_tensor(sparse, dim=0)
+
+    @skipMPS
+    @skipXPU
+    @parametrize(
+        "layout", [torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc]
+    )
+    def test_hash_tensor_sparse_compressed_preserve_batch(self, device, layout):
+        matrix = torch.tensor([[1, 0], [0, 2]], device=device)
+        dense = torch.stack((matrix, 3 * matrix))
+        options = {"blocksize": (2, 2)} if layout in (torch.sparse_bsr, torch.sparse_bsc) else {}
+        sparse = dense.to_sparse(layout=layout, **options)
+        for keepdim in (False, True):
+            expected = torch.hash_tensor(dense, (-2, -1), keepdim=keepdim)
+            out = torch.empty(0, dtype=torch.uint64, device=device)
+            self.assertIs(
+                torch.hash_tensor(sparse, (-2, -1), keepdim=keepdim, out=out), out
+            )
+            self.assertEqual(out, expected)
+
+    @skipMPS
+    @skipXPU
+    def test_hash_tensor_sparse_compressed_preserve_dense_payload(self, device):
+        dense = torch.zeros((2, 2, 3), device=device)
+        dense[0, 0, :] = torch.tensor([1, 2, 3], device=device)
+        sparse = dense.to_sparse(layout=torch.sparse_csr, dense_dim=1)
+        self.assertEqual(torch.hash_tensor(sparse, (0, 1)), torch.hash_tensor(dense, (0, 1)))
+        empty = torch.zeros_like(dense).to_sparse(layout=torch.sparse_csr, dense_dim=1)
+        self.assertEqual(
+            torch.hash_tensor(empty, (0, 1)), torch.hash_tensor(torch.zeros_like(dense), (0, 1))
+        )
 
     @skipMPS
     @skipXPU

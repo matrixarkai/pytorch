@@ -2234,6 +2234,51 @@ Tensor dist(const Tensor &self, const Tensor& other, const Scalar& p){
 
 enum class HashMode { XOR_SUM = 0 };
 
+namespace {
+
+Tensor hash_compressed_sparse_dimensions(
+    const Tensor& self,
+    IntArrayRef dim,
+    bool keepdim,
+    int64_t mode) {
+  const auto reduced = dim_list_to_bitset(dim, self.dim());
+  const int64_t batch_dims = self.dim() - self.sparse_dim() - self.dense_dim();
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      reduced[batch_dims] && reduced[batch_dims + 1],
+      "hash_tensor for compressed sparse tensors requires reducing both sparse dimensions");
+
+  const auto values = self.values();
+  // Values store the two sparse dimensions as a single entry axis, plus
+  // the two block axes for block-compressed layouts.
+  const int64_t value_dense_start = values.dim() - self.dense_dim();
+  DimVector value_dims;
+  DimVector output_shape;
+  for (const auto d : c10::irange(self.dim())) {
+    if (!reduced[d]) {
+      output_shape.push_back(self.size(d));
+    } else if (keepdim) {
+      output_shape.push_back(1);
+    }
+    if (d < batch_dims && reduced[d]) {
+      value_dims.push_back(d);
+    }
+  }
+  for (int64_t d = batch_dims; d < value_dense_start; ++d) {
+    value_dims.push_back(d);
+  }
+  for (const auto d : c10::irange(self.dense_dim())) {
+    if (reduced[batch_dims + self.sparse_dim() + d]) {
+      value_dims.push_back(value_dense_start + d);
+    }
+  }
+  if (values.numel() == 0) {
+    return at::zeros(output_shape, values.options().dtype(at::kUInt64));
+  }
+  return at::hash_tensor(values, value_dims, false, mode).reshape(output_shape);
+}
+
+} // namespace
+
 Tensor hash_tensor_sparse(
     const Tensor& self,
     IntArrayRef dim,
@@ -2243,14 +2288,18 @@ Tensor hash_tensor_sparse(
       mode == static_cast<int64_t>(HashMode::XOR_SUM),
       "Unknown hash_tensor mode: ",
       mode);
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      dim.empty() ||
-          dim_list_to_bitset(dim, self.dim()).count() ==
-              static_cast<size_t>(std::max<int64_t>(self.dim(), 1)),
-      "hash_tensor for sparse tensors requires reducing all dimensions");
   if (self.numel() == 0) {
     native::zero_numel_check_dims(self, dim, "hash_tensor");
   }
+  const bool all_dims =
+      dim.empty() ||
+      dim_list_to_bitset(dim, self.dim()).count() ==
+          static_cast<size_t>(std::max<int64_t>(self.dim(), 1));
+  if (!all_dims && !self.is_sparse()) {
+    return hash_compressed_sparse_dimensions(self, dim, keepdim, mode);
+  }
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      all_dims, "hash_tensor for sparse COO tensors requires reducing all dimensions");
   // COO can contain duplicates. Compressed layouts have unique coordinates
   // by construction, and any zero padding in stored blocks contributes zero
   // to the XOR. Neither path needs to materialize the logical tensor.

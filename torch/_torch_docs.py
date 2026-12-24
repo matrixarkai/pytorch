@@ -5391,7 +5391,9 @@ dimension :attr:`dim` given by mode. If :attr:`dim` is a list of dimensions,
 reduce over all of them.
 
 .. note::
-    Sparse inputs require reducing all dimensions.
+    Sparse COO inputs require reducing all dimensions. Compressed sparse
+    inputs require reducing both sparse dimensions. Batch or dense payload
+    dimensions can be retained.
 
 {keepdim_details}
 
