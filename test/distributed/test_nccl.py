@@ -1320,6 +1320,55 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_nccl_version((2, 29, 0), "requires NCCL device communicators")
     @skip_if_lt_x_gpu(2)
+    def test_all_to_all_uneven_scatter(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        ranks = self.world_size
+        rows = 3 * ranks
+        width = 5
+        storage = symm_mem.empty(
+            (rows, 2 * width + 2), dtype=torch.int32, device=self.device
+        )
+        symm_mem.rendezvous(storage, group=group)
+        inp = storage[:, 1:-1:2]
+        values = torch.arange(rows * width, dtype=inp.dtype, device=self.device)
+        inp.copy_(values.view_as(inp) + self.rank * values.numel())
+
+        # The second launch also checks barrier reuse after a rank received
+        # zero elements on the first launch.
+        for splits in ([0, 6] + [3] * (ranks - 2), [4, 2] + [3] * (ranks - 2)):
+            local_rows = splits[self.rank]
+            output_storage = torch.full(
+                (width * ranks, local_rows + 2),
+                -1, device=self.device, dtype=inp.dtype,
+            )
+            out = output_storage[:, 1 : 1 + local_rows].transpose(0, 1)
+            symm_mem.all_to_all_nd(inp, out, 0, 1, group=group, scatter_sizes=splits)
+            offset = sum(splits[:self.rank])
+            expected = torch.cat(
+                [
+                    (values + peer * values.numel())
+                    .view_as(inp)
+                    .narrow(0, offset, local_rows)
+                    for peer in range(ranks)
+                ],
+                dim=1,
+            )
+            reference = torch.full_like(output_storage, -1)
+            reference[:, 1 : 1 + local_rows].transpose(0, 1).copy_(expected)
+            self.assertEqual(output_storage, reference)
+
+        for bad in ([rows], [-1, rows + 1] + [0] * (ranks - 2), [0] * ranks):
+            with self.assertRaisesRegex(RuntimeError, "scatter_sizes"):
+                symm_mem.all_to_all_nd(
+                    inp, out, 0, 1, group=group, scatter_sizes=bad
+                )
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_nccl_version((2, 29, 0), "requires NCCL device communicators")
+    @skip_if_lt_x_gpu(2)
     @parametrize("axes", [(0, 3), (2, 0), (-1, 1)])
     def test_all_to_all_strided_views(self, axes):
         symm_mem.set_backend("NCCL")

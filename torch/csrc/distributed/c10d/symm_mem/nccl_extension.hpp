@@ -61,5 +61,6 @@ TORCH_API void nccl_all_to_all_nd(
     at::Tensor& out,
     int64_t scatter_dim,
     int64_t gather_dim,
-    const std::string& group_name);
+    const std::string& group_name,
+    std::optional<at::IntArrayRef> scatter_sizes = std::nullopt);
 } // namespace c10d::nccl_extension
