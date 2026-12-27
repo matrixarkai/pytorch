@@ -288,15 +288,30 @@ AllToAllAxesPlan make_axes_plan(
     run_elements *= extent;
     --plan.dimensions;
   }
-  for (int dim = 0; dim < plan.dimensions; ++dim) {
-    plan.extents[dim] = dim == scatter_dim ? local_scatter : input.size(dim);
-    // A length-one axis always has coordinate zero, regardless of how
-    // PyTorch represents that axis's stride.
-    if (plan.extents[dim] > 1) {
-      plan.src_strides[dim] = input.stride(dim) * element_bytes;
-      if (local_scatter != 0) {
-        plan.dst_strides[dim] = output.stride(dim) * element_bytes;
-      }
+  const int axes_end = plan.dimensions;
+  plan.dimensions = 0;
+  for (int dim = 0; local_scatter != 0 && dim < axes_end; ++dim) {
+    const uint64_t extent = dim == scatter_dim ? local_scatter : input.size(dim);
+    if (extent == 1) {
+      continue;
+    }
+    const uint64_t src_stride = input.stride(dim) * element_bytes;
+    const uint64_t dst_stride = output.stride(dim) * element_bytes;
+    // Flatten affine coordinates shared by both layouts to reduce divisions
+    // in the kernel. Division keeps the stride comparison overflow-free.
+    const int previous = plan.dimensions - 1;
+    if (previous >= 0 && plan.src_strides[previous] % extent == 0 &&
+        plan.src_strides[previous] / extent == src_stride &&
+        plan.dst_strides[previous] % extent == 0 &&
+        plan.dst_strides[previous] / extent == dst_stride) {
+      plan.extents[previous] *= extent;
+      plan.src_strides[previous] = src_stride;
+      plan.dst_strides[previous] = dst_stride;
+    } else {
+      plan.extents[plan.dimensions] = extent;
+      plan.src_strides[plan.dimensions] = src_stride;
+      plan.dst_strides[plan.dimensions] = dst_stride;
+      ++plan.dimensions;
     }
   }
   plan.run_bytes = run_elements * element_bytes;
