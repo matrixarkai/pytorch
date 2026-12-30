@@ -563,6 +563,8 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
   // Matching allocations must already have rendezvoused in the group.
   m.def("nccl_put_batch(Tensor(a!)[] tensors, int[] peers, str? group_name=None) -> ()");
   m.def("nccl_get_batch(Tensor(a!)[] tensors, int[] peers, str? group_name=None) -> ()");
+  m.def("nccl_put_view(Tensor local, Tensor(a!) remote, int peer, str? group_name=None) -> ()");
+  m.def("nccl_get_view(Tensor(a!) local, Tensor remote, int peer, str? group_name=None) -> ()");
   m.def(
       "nccl_get_out(Tensor(a!) dst, __torch__.torch.classes.c10d.SymmetricMemory hdl, int offset, int size, int peer) -> ()");
   m.def(

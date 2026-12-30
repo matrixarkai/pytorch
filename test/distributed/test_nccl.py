@@ -992,6 +992,43 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_symmetric_memory_device_API
     @skip_if_lt_x_gpu(2)
+    def test_nccl_rma_paired_views(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        ops = torch.ops.symm_mem
+        base = symm_mem.empty((15, 20), dtype=torch.int32, device=self.device)
+        symm_mem.rendezvous(base, group)
+        remote = base[1:11:2, 2:14:3].T
+        source = torch.arange(20, dtype=torch.int32, device=self.device).reshape(4, 5)
+        base.fill_(-1)
+        c10d.barrier()
+        if self.rank == 1:
+            ops.nccl_put_view(source, remote, 0, group)
+        c10d.barrier()
+        if self.rank == 0:
+            expected = torch.full_like(base, -1)
+            expected[1:11:2, 2:14:3].T.copy_(source)
+            self.assertEqual(base, expected)
+        c10d.barrier()
+
+        if self.rank == 1:
+            local_base = torch.full((8, 12), -2, dtype=torch.int32, device=self.device)
+            local = local_base[::2, 1:11:2]
+            ops.nccl_get_view(local, remote, 0, group)
+            expected = torch.full_like(local_base, -2)
+            expected[::2, 1:11:2].copy_(source)
+            self.assertEqual(local_base, expected)
+            with self.assertRaisesRegex(RuntimeError, "same shape"):
+                ops.nccl_get_view(local[:, :-1], remote, 0, group)
+            with self.assertRaisesRegex(RuntimeError, "cannot alias"):
+                ops.nccl_get_view(remote, remote, self.rank, group)
+        c10d.barrier()
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_symmetric_memory_device_API
+    @skip_if_lt_x_gpu(2)
     def test_nccl_batched_strided_rma(self):
         symm_mem.set_backend("NCCL")
         torch.cuda.set_device(self.rank)
