@@ -990,6 +990,57 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
             ops.nccl_get(view, -1, group)
 
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_symmetric_memory_device_API
+    @skip_if_lt_x_gpu(2)
+    def test_nccl_batched_strided_rma(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        ops = torch.ops.symm_mem
+        buffers = [
+            symm_mem.empty((17 + i, 21), dtype=torch.int32, device=self.device)
+            for i in range(9)
+        ]
+        handles = [symm_mem.rendezvous(buf, group) for buf in buffers]
+        self.assertTrue(all(handle is not None for handle in handles))
+
+        def select(buf, i):
+            return buf[1:-1:2, 2::3].T if i % 2 else buf[1:-1]
+
+        views = [select(buf, i) for i, buf in enumerate(buffers)]
+        peers = [0] * 10
+        for buf in buffers:
+            buf.fill_(self.rank)
+        c10d.barrier()
+        if self.rank == 1:
+            ops.nccl_put_batch([buffers[0][:0], *views], peers, group)
+        c10d.barrier()
+        if self.rank == 0:
+            for i, buf in enumerate(buffers):
+                expected = torch.zeros_like(buf)
+                select(expected, i).fill_(1)
+                self.assertEqual(buf, expected)
+        c10d.barrier()
+
+        for buf in buffers:
+            buf.fill_(self.rank)
+        c10d.barrier()
+        if self.rank == 0:
+            with self.assertRaisesRegex(RuntimeError, "distinct symmetric"):
+                ops.nccl_get_batch([views[0], views[0]], [1, 1], group)
+            with self.assertRaisesRegex(RuntimeError, "valid rank"):
+                ops.nccl_get_batch(views, [1] * 8 + [-1], group)
+            for buf in buffers:
+                self.assertEqual(buf, torch.zeros_like(buf))
+            ops.nccl_get_batch(views, [1] * 9, group)
+            for i, buf in enumerate(buffers):
+                expected = torch.zeros_like(buf)
+                select(expected, i).fill_(1)
+                self.assertEqual(buf, expected)
+        c10d.barrier()
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_nccl_version((2, 29), "NCCL one-sided host API support from nccl 2.29")
     @skip_if_lt_x_gpu(2)
     def test_nccl_symmem_handle_signal(self):
