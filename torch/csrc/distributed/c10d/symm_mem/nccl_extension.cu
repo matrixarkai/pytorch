@@ -386,6 +386,134 @@ void launch_rma_batch(
   }
 }
 
+// Enumerate logical coordinates in the same order on both views. Each
+// stride array represents one operand, so transposes and stepped slices can
+// be combined without packing either side.
+struct RmaPairedLayout {
+  size_t extent[kMaxRmaDimensions]{};
+  size_t local_stride[kMaxRmaDimensions]{};
+  size_t remote_stride[kMaxRmaDimensions]{};
+  size_t dimensions = 0;
+};
+
+RmaPairedLayout make_rma_paired_layout(
+    const at::Tensor& local, const at::Tensor& remote) {
+  RmaPairedLayout plan;
+  for (int64_t axis = local.dim() - 1; axis >= 0; --axis) {
+    const size_t extent = local.size(axis);
+    if (extent == 1) {
+      continue;
+    }
+    const size_t lhs = local.stride(axis);
+    const size_t rhs = remote.stride(axis);
+    if (plan.dimensions != 0) {
+      const auto previous = plan.dimensions - 1;
+      const auto inner = plan.extent[previous];
+      if (lhs % inner == 0 && lhs / inner == plan.local_stride[previous] &&
+          rhs % inner == 0 && rhs / inner == plan.remote_stride[previous]) {
+        plan.extent[previous] *= extent;
+        continue;
+      }
+    }
+    TORCH_CHECK(plan.dimensions < kMaxRmaDimensions,
+                "NCCL RMA copy supports at most 16 unmerged dimensions");
+    plan.extent[plan.dimensions] = extent;
+    plan.local_stride[plan.dimensions] = lhs;
+    plan.remote_stride[plan.dimensions] = rhs;
+    ++plan.dimensions;
+  }
+  return plan;
+}
+
+template <bool Get>
+__device__ void copy_rma_paired_view(
+    char* local, char* remote, RmaPairedLayout plan, size_t elements,
+    size_t element_bytes) {
+  const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t index = first; index < elements; index += step) {
+    size_t remaining = index;
+    size_t local_offset = 0;
+    size_t remote_offset = 0;
+    for (size_t dim = 0; dim < plan.dimensions; ++dim) {
+      const size_t coordinate = remaining % plan.extent[dim];
+      remaining /= plan.extent[dim];
+      local_offset += coordinate * plan.local_stride[dim];
+      remote_offset += coordinate * plan.remote_stride[dim];
+    }
+    auto* local_element = local + local_offset * element_bytes;
+    auto* remote_element = remote + remote_offset * element_bytes;
+    for (size_t byte = 0; byte < element_bytes; ++byte) {
+      if constexpr (Get) {
+        local_element[byte] = remote_element[byte];
+      } else {
+        remote_element[byte] = local_element[byte];
+      }
+    }
+  }
+}
+
+template <bool Get>
+__global__ void lsa_rma_copy_view_kernel(
+    char* local, void** buffers, int peer, size_t offset, RmaLayout matching,
+    RmaPairedLayout paired, bool same_layout) {
+  auto* remote = get_remote_ptr(buffers, peer, offset);
+  if (same_layout) {
+    const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
+    if constexpr (Get) {
+      copy_rma_view(remote, local, matching, first, step);
+    } else {
+      copy_rma_view(local, remote, matching, first, step);
+    }
+  } else {
+    copy_rma_paired_view<Get>(
+        local, remote, paired, matching.elements, matching.element_bytes);
+  }
+}
+
+template <bool Get>
+void launch_rma_copy_view(
+    const at::Tensor& local, const at::Tensor& remote, int64_t peer,
+    const std::string& group) {
+  TORCH_CHECK(local.device() == remote.device(),
+              "NCCL RMA copy views must be on the same CUDA device");
+  TORCH_CHECK(local.sizes() == remote.sizes(),
+              "NCCL RMA copy views must have the same shape");
+  TORCH_CHECK(local.scalar_type() == remote.scalar_type(),
+              "NCCL RMA copy views must have the same dtype");
+  const auto local_layout = make_rma_layout(local);
+  const auto remote_layout = make_rma_layout(remote);
+  if (local_layout.elements == 0) {
+    return;
+  }
+  c10::cuda::CUDAGuard guard(local.device());
+  auto memory = c10d::symmetric_memory::rendezvous(remote, group);
+  TORCH_CHECK(memory, "NCCL RMA requires a symmetric-memory allocation");
+  TORCH_CHECK(peer >= 0 && peer < memory->get_world_size(),
+              "NCCL RMA peer must be a valid rank in the group");
+  TORCH_CHECK(peer != memory->get_rank() || !local.is_alias_of(remote),
+              "NCCL RMA copy views cannot alias for a self transfer");
+  const size_t offset = remote.storage_offset() * remote_layout.element_bytes;
+  const size_t capacity = memory->get_buffer_size();
+  TORCH_CHECK(offset <= capacity && remote_layout.span_bytes <= capacity - offset,
+              "NCCL RMA view extends beyond the registered buffer");
+
+  const bool same_layout = local.strides() == remote.strides();
+  const auto paired = same_layout ? RmaPairedLayout{} :
+      make_rma_paired_layout(local, remote);
+  const size_t elements = local_layout.elements;
+  const auto blocks = same_layout ? rma_blocks(local_layout) :
+      std::clamp<size_t>(
+          elements / THREADS_PER_BLOCK + (elements % THREADS_PER_BLOCK != 0),
+          1, kMaxRmaBlocks);
+  lsa_rma_copy_view_kernel<Get>
+      <<<blocks, THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
+          static_cast<char*>(local.data_ptr()), memory->get_buffer_ptrs_dev(),
+          peer, offset, local_layout, paired, same_layout);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <bool Get, bool Signal>
 void launch_rma_view(
     at::Tensor& tensor, int64_t peer, const std::string& group, uint64_t signal = 0) {
@@ -553,6 +681,26 @@ void nccl_get_batch(
     const std::optional<std::string>& group_name) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
   launch_rma_batch<true>(tensors, peers, group_or_default(group_name));
+#else
+  TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
+#endif
+}
+
+void nccl_put_view(
+    const at::Tensor& local, at::Tensor& remote, int64_t peer,
+    const std::optional<std::string>& group_name) {
+#ifdef NCCL_HAS_SYMMEM_SUPPORT
+  launch_rma_copy_view<false>(local, remote, peer, group_or_default(group_name));
+#else
+  TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
+#endif
+}
+
+void nccl_get_view(
+    at::Tensor& local, const at::Tensor& remote, int64_t peer,
+    const std::optional<std::string>& group_name) {
+#ifdef NCCL_HAS_SYMMEM_SUPPORT
+  launch_rma_copy_view<true>(local, remote, peer, group_or_default(group_name));
 #else
   TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
 #endif
@@ -753,6 +901,8 @@ TORCH_LIBRARY_IMPL(symm_mem, CUDA, m) {
   m.impl("nccl_get", c10d::nccl_extension::nccl_get);
   m.impl("nccl_put_batch", c10d::nccl_extension::nccl_put_batch);
   m.impl("nccl_get_batch", c10d::nccl_extension::nccl_get_batch);
+  m.impl("nccl_put_view", c10d::nccl_extension::nccl_put_view);
+  m.impl("nccl_get_view", c10d::nccl_extension::nccl_get_view);
   // APIs that accept a signal pad from user
   // TODO: rename with more descriptive name
   m.impl("nccl_wait_for_signal", c10d::nccl_extension::nccl_wait_for_signal);
