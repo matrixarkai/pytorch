@@ -560,6 +560,9 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
       "nvshmem_put_with_signal(Tensor(a) tensor, Tensor(a) sigpad, int signal, int peer) -> ()");
   m.def("nccl_put(Tensor(a!) tensor, int peer, str? group_name=None) -> ()");
   m.def("nccl_get(Tensor(a!) tensor, int peer, str? group_name=None) -> ()");
+  // Matching allocations must already have rendezvoused in the group.
+  m.def("nccl_put_batch(Tensor(a!)[] tensors, int[] peers, str? group_name=None) -> ()");
+  m.def("nccl_get_batch(Tensor(a!)[] tensors, int[] peers, str? group_name=None) -> ()");
   m.def(
       "nccl_get_out(Tensor(a!) dst, __torch__.torch.classes.c10d.SymmetricMemory hdl, int offset, int size, int peer) -> ()");
   m.def(

@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <limits>
 #include <type_traits>
+#include <unordered_set>
+#include <utility>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/IntegerDivider.h>
@@ -278,6 +280,112 @@ __global__ void lsa_rma_kernel(
   }
 }
 
+constexpr size_t kRmaBatchCapacity = 4;
+constexpr size_t kMaxRmaBlocks = 4096;
+
+struct RmaBatchEntry {
+  RmaLayout layout;
+  void** buffers;
+  char* local;
+  size_t offset;
+  unsigned int blocks;
+  int peer;
+};
+
+struct RmaBatch {
+  RmaBatchEntry entries[kRmaBatchCapacity]{};
+};
+
+// Keep the launch compatible with CUDA's legacy 4 KiB parameter limit.
+static_assert(sizeof(RmaBatch) <= 4096);
+
+unsigned int rma_blocks(const RmaLayout& layout) {
+  const auto work = layout.span_bytes == layout.elements * layout.element_bytes
+      ? layout.span_bytes / 16 + (layout.span_bytes % 16 != 0)
+      : layout.elements;
+  return std::clamp<size_t>(
+      work / THREADS_PER_BLOCK + (work % THREADS_PER_BLOCK != 0),
+      1,
+      kMaxRmaBlocks);
+}
+
+template <bool Get>
+__global__ void lsa_rma_batch_kernel(RmaBatch batch) {
+  // The host grid contains exactly the blocks needed for each entry.
+  auto block = blockIdx.x;
+  int index = 0;
+  while (block >= batch.entries[index].blocks) {
+    block -= batch.entries[index].blocks;
+    ++index;
+  }
+  const auto& entry = batch.entries[index];
+  auto* remote = get_remote_ptr(entry.buffers, entry.peer, entry.offset);
+  const size_t thread = static_cast<size_t>(block) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(entry.blocks) * blockDim.x;
+  if constexpr (Get) {
+    copy_rma_view(remote, entry.local, entry.layout, thread, stride);
+  } else {
+    copy_rma_view(entry.local, remote, entry.layout, thread, stride);
+  }
+}
+
+// Batch entries must refer to distinct symmetric allocations. This rules out
+// conflicting copies between entries without imposing order on CUDA blocks.
+template <bool Get>
+void launch_rma_batch(
+    at::TensorList tensors, at::IntArrayRef peers, const std::string& group) {
+  TORCH_CHECK(!tensors.empty(), "NCCL RMA batch requires at least one tensor");
+  TORCH_CHECK(tensors.size() == peers.size(),
+              "NCCL RMA batch requires one peer per tensor");
+
+  const auto device = tensors.front().device();
+  c10::cuda::CUDAGuard device_guard(device);
+  c10::SmallVector<RmaBatchEntry, kRmaBatchCapacity> entries;
+  c10::SmallVector<c10::intrusive_ptr<SymmetricMemory>, kRmaBatchCapacity>
+      memories;
+  entries.reserve(tensors.size());
+  memories.reserve(tensors.size());
+  std::unordered_set<const c10::StorageImpl*> storages;
+  for (const auto i : c10::irange(tensors.size())) {
+    const auto& tensor = tensors[i];
+    TORCH_CHECK(tensor.device() == device,
+                "NCCL RMA batch tensors must be on the same device");
+    auto layout = make_rma_layout(tensor);
+    if (layout.elements == 0) {
+      continue;
+    }
+    TORCH_CHECK(storages.insert(tensor.storage().unsafeGetStorageImpl()).second,
+                "NCCL RMA batch requires distinct symmetric allocations");
+    auto memory = c10d::symmetric_memory::rendezvous(tensor, group);
+    TORCH_CHECK(memory, "NCCL RMA requires a symmetric-memory allocation");
+    const auto peer = peers[i];
+    TORCH_CHECK(peer >= 0 && peer < memory->get_world_size(),
+                "NCCL RMA peer must be a valid rank in the group");
+    const size_t offset = tensor.storage_offset() * layout.element_bytes;
+    const size_t capacity = memory->get_buffer_size();
+    TORCH_CHECK(offset <= capacity && layout.span_bytes <= capacity - offset,
+                "NCCL RMA view extends beyond the registered buffer");
+    entries.push_back({layout, memory->get_buffer_ptrs_dev(),
+                       static_cast<char*>(tensor.data_ptr()), offset,
+                       rma_blocks(layout), static_cast<int>(peer)});
+    memories.push_back(std::move(memory));
+  }
+
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  for (size_t first = 0; first < entries.size(); first += kRmaBatchCapacity) {
+    const auto count = std::min(kRmaBatchCapacity, entries.size() - first);
+    RmaBatch batch;
+    unsigned int blocks = 0;
+    for (const auto i : c10::irange(count)) {
+      batch.entries[i] = entries[first + i];
+      blocks += batch.entries[i].blocks;
+    }
+    lsa_rma_batch_kernel<Get>
+        <<<blocks, THREADS_PER_BLOCK, 0, stream>>>(batch);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
 template <bool Get, bool Signal>
 void launch_rma_view(
     at::Tensor& tensor, int64_t peer, const std::string& group, uint64_t signal = 0) {
@@ -303,12 +411,7 @@ void launch_rma_view(
 
   // Use bounded grid-stride traversal for large tensors and launch one block
   // for an empty signaled put so it still publishes the signal.
-  constexpr size_t kMaxBlocks = 4096;
-  const auto work = layout.span_bytes == layout.elements * layout.element_bytes
-      ? layout.span_bytes / 16 + (layout.span_bytes % 16 != 0)
-      : layout.elements;
-  const auto blocks = std::clamp<size_t>(
-      work / THREADS_PER_BLOCK + (work % THREADS_PER_BLOCK != 0), 1, kMaxBlocks);
+  const auto blocks = rma_blocks(layout);
   const auto launch = [&](unsigned int* counter, void** pads) {
     lsa_rma_kernel<Get, Signal>
         <<<blocks, THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
@@ -430,6 +533,28 @@ void nccl_get(
   launch_rma_view<true, false>(tensor, peer, group_or_default(group_name));
 #else
   TORCH_CHECK(false, "NCCL symmetric memory is not supported. Requires NCCL >= 2.28.9");
+#endif
+}
+
+void nccl_put_batch(
+    at::TensorList tensors,
+    at::IntArrayRef peers,
+    const std::optional<std::string>& group_name) {
+#ifdef NCCL_HAS_SYMMEM_SUPPORT
+  launch_rma_batch<false>(tensors, peers, group_or_default(group_name));
+#else
+  TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
+#endif
+}
+
+void nccl_get_batch(
+    at::TensorList tensors,
+    at::IntArrayRef peers,
+    const std::optional<std::string>& group_name) {
+#ifdef NCCL_HAS_SYMMEM_SUPPORT
+  launch_rma_batch<true>(tensors, peers, group_or_default(group_name));
+#else
+  TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
 #endif
 }
 
@@ -626,6 +751,8 @@ void nccl_get_out_boxed(
 TORCH_LIBRARY_IMPL(symm_mem, CUDA, m) {
   m.impl("nccl_put", c10d::nccl_extension::nccl_put);
   m.impl("nccl_get", c10d::nccl_extension::nccl_get);
+  m.impl("nccl_put_batch", c10d::nccl_extension::nccl_put_batch);
+  m.impl("nccl_get_batch", c10d::nccl_extension::nccl_get_batch);
   // APIs that accept a signal pad from user
   // TODO: rename with more descriptive name
   m.impl("nccl_wait_for_signal", c10d::nccl_extension::nccl_wait_for_signal);
