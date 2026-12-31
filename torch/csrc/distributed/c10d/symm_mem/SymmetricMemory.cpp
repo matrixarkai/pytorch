@@ -565,6 +565,8 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
   m.def("nccl_get_batch(Tensor(a!)[] tensors, int[] peers, str? group_name=None) -> ()");
   m.def("nccl_put_view(Tensor local, Tensor(a!) remote, int peer, str? group_name=None) -> ()");
   m.def("nccl_get_view(Tensor(a!) local, Tensor remote, int peer, str? group_name=None) -> ()");
+  m.def("nccl_put_views(Tensor[] locals, Tensor(a!)[] remotes, int[] peers, str? group_name=None) -> ()");
+  m.def("nccl_get_views(Tensor(a!)[] locals, Tensor[] remotes, int[] peers, str? group_name=None) -> ()");
   m.def(
       "nccl_get_out(Tensor(a!) dst, __torch__.torch.classes.c10d.SymmetricMemory hdl, int offset, int size, int peer) -> ()");
   m.def(

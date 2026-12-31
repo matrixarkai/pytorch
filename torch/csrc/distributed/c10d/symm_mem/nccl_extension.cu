@@ -427,10 +427,8 @@ RmaPairedLayout make_rma_paired_layout(
 
 template <bool Get>
 __device__ void copy_rma_paired_view(
-    char* local, char* remote, RmaPairedLayout plan, size_t elements,
-    size_t element_bytes) {
-  const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
+    char* local, char* remote, const RmaPairedLayout& plan, size_t elements,
+    size_t element_bytes, size_t first, size_t step) {
   for (size_t index = first; index < elements; index += step) {
     size_t remaining = index;
     size_t local_offset = 0;
@@ -453,27 +451,63 @@ __device__ void copy_rma_paired_view(
   }
 }
 
+struct RmaPairedCopy {
+  RmaLayout matching;
+  RmaPairedLayout paired;
+  char* local = nullptr;
+  void** buffers = nullptr;
+  size_t offset = 0;
+  unsigned int blocks = 0;
+  int peer = 0;
+  bool same_layout = false;
+};
+
+constexpr size_t kPairedBatchCapacity = 4;
+struct RmaPairedBatch {
+  RmaPairedCopy copies[kPairedBatchCapacity]{};
+};
+static_assert(sizeof(RmaPairedBatch) <= 4096);
+
 template <bool Get>
-__global__ void lsa_rma_copy_view_kernel(
-    char* local, void** buffers, int peer, size_t offset, RmaLayout matching,
-    RmaPairedLayout paired, bool same_layout) {
-  auto* remote = get_remote_ptr(buffers, peer, offset);
-  if (same_layout) {
-    const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
+__device__ void execute_paired_copy(const RmaPairedCopy& copy, size_t block) {
+  auto* remote = get_remote_ptr(copy.buffers, copy.peer, copy.offset);
+  const size_t first = block * blockDim.x + threadIdx.x;
+  const size_t step = static_cast<size_t>(copy.blocks) * blockDim.x;
+  if (copy.same_layout) {
     if constexpr (Get) {
-      copy_rma_view(remote, local, matching, first, step);
+      copy_rma_view(remote, copy.local, copy.matching, first, step);
     } else {
-      copy_rma_view(local, remote, matching, first, step);
+      copy_rma_view(copy.local, remote, copy.matching, first, step);
     }
   } else {
     copy_rma_paired_view<Get>(
-        local, remote, paired, matching.elements, matching.element_bytes);
+        copy.local, remote, copy.paired, copy.matching.elements,
+        copy.matching.element_bytes, first, step);
   }
 }
 
 template <bool Get>
-void launch_rma_copy_view(
+__global__ void lsa_rma_copy_view_kernel(RmaPairedCopy copy) {
+  execute_paired_copy<Get>(copy, blockIdx.x);
+}
+
+template <bool Get>
+__global__ void lsa_rma_copy_views_kernel(RmaPairedBatch batch) {
+  auto block = blockIdx.x;
+  size_t index = 0;
+  while (block >= batch.copies[index].blocks) {
+    block -= batch.copies[index].blocks;
+    ++index;
+  }
+  execute_paired_copy<Get>(batch.copies[index], block);
+}
+
+struct PreparedPairedCopy {
+  RmaPairedCopy copy;
+  c10::intrusive_ptr<SymmetricMemory> memory;
+};
+
+PreparedPairedCopy prepare_rma_copy_view(
     const at::Tensor& local, const at::Tensor& remote, int64_t peer,
     const std::string& group) {
   TORCH_CHECK(local.device() == remote.device(),
@@ -485,9 +519,8 @@ void launch_rma_copy_view(
   const auto local_layout = make_rma_layout(local);
   const auto remote_layout = make_rma_layout(remote);
   if (local_layout.elements == 0) {
-    return;
+    return {};
   }
-  c10::cuda::CUDAGuard guard(local.device());
   auto memory = c10d::symmetric_memory::rendezvous(remote, group);
   TORCH_CHECK(memory, "NCCL RMA requires a symmetric-memory allocation");
   TORCH_CHECK(peer >= 0 && peer < memory->get_world_size(),
@@ -507,11 +540,67 @@ void launch_rma_copy_view(
       std::clamp<size_t>(
           elements / THREADS_PER_BLOCK + (elements % THREADS_PER_BLOCK != 0),
           1, kMaxRmaBlocks);
+  return {{local_layout, paired, static_cast<char*>(local.data_ptr()),
+           memory->get_buffer_ptrs_dev(), offset, static_cast<unsigned int>(blocks),
+           static_cast<int>(peer), same_layout},
+          std::move(memory)};
+}
+
+template <bool Get>
+void launch_rma_copy_view(
+    const at::Tensor& local, const at::Tensor& remote, int64_t peer,
+    const std::string& group) {
+  c10::cuda::CUDAGuard guard(local.device());
+  const auto prepared = prepare_rma_copy_view(local, remote, peer, group);
+  if (prepared.copy.blocks == 0) {
+    return;
+  }
   lsa_rma_copy_view_kernel<Get>
-      <<<blocks, THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
-          static_cast<char*>(local.data_ptr()), memory->get_buffer_ptrs_dev(),
-          peer, offset, local_layout, paired, same_layout);
+      <<<prepared.copy.blocks, THREADS_PER_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
+          prepared.copy);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <bool Get>
+void launch_rma_copy_views(
+    at::TensorList locals, at::TensorList remotes, at::IntArrayRef peers,
+    const std::string& group) {
+  TORCH_CHECK(!locals.empty() && locals.size() == remotes.size() &&
+                  locals.size() == peers.size(),
+              "NCCL RMA needs equally sized nonempty local, remote, and peer lists");
+  const auto device = locals.front().device();
+  c10::cuda::CUDAGuard guard(device);
+  c10::SmallVector<PreparedPairedCopy, kPairedBatchCapacity> prepared;
+  prepared.reserve(locals.size());
+  // Reject storage sharing across pairs, including conflicts between one
+  // pair's local view and another pair's remote exemplar.
+  std::unordered_set<const c10::StorageImpl*> allocations;
+  for (const auto i : c10::irange(locals.size())) {
+    TORCH_CHECK(locals[i].device() == device,
+                "NCCL RMA local views must be on the same CUDA device");
+    auto entry = prepare_rma_copy_view(locals[i], remotes[i], peers[i], group);
+    if (entry.copy.blocks == 0) {
+      continue;
+    }
+    auto* local = locals[i].storage().unsafeGetStorageImpl();
+    auto* remote = remotes[i].storage().unsafeGetStorageImpl();
+    TORCH_CHECK(allocations.insert(local).second &&
+                    (remote == local || allocations.insert(remote).second),
+                "NCCL RMA copy pairs must use distinct allocations");
+    prepared.push_back(std::move(entry));
+  }
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  for (size_t first = 0; first < prepared.size(); first += kPairedBatchCapacity) {
+    RmaPairedBatch batch;
+    unsigned int blocks = 0;
+    const auto count = std::min(kPairedBatchCapacity, prepared.size() - first);
+    for (const auto i : c10::irange(count)) {
+      batch.copies[i] = prepared[first + i].copy;
+      blocks += batch.copies[i].blocks;
+    }
+    lsa_rma_copy_views_kernel<Get><<<blocks, THREADS_PER_BLOCK, 0, stream>>>(batch);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
 }
 
 template <bool Get, bool Signal>
@@ -701,6 +790,26 @@ void nccl_get_view(
     const std::optional<std::string>& group_name) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
   launch_rma_copy_view<true>(local, remote, peer, group_or_default(group_name));
+#else
+  TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
+#endif
+}
+
+void nccl_put_views(
+    at::TensorList locals, at::TensorList remotes, at::IntArrayRef peers,
+    const std::optional<std::string>& group_name) {
+#ifdef NCCL_HAS_SYMMEM_SUPPORT
+  launch_rma_copy_views<false>(locals, remotes, peers, group_or_default(group_name));
+#else
+  TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
+#endif
+}
+
+void nccl_get_views(
+    at::TensorList locals, at::TensorList remotes, at::IntArrayRef peers,
+    const std::optional<std::string>& group_name) {
+#ifdef NCCL_HAS_SYMMEM_SUPPORT
+  launch_rma_copy_views<true>(locals, remotes, peers, group_or_default(group_name));
 #else
   TORCH_CHECK(false, "NCCL symmetric memory requires NCCL >= 2.28.9");
 #endif
@@ -903,6 +1012,8 @@ TORCH_LIBRARY_IMPL(symm_mem, CUDA, m) {
   m.impl("nccl_get_batch", c10d::nccl_extension::nccl_get_batch);
   m.impl("nccl_put_view", c10d::nccl_extension::nccl_put_view);
   m.impl("nccl_get_view", c10d::nccl_extension::nccl_get_view);
+  m.impl("nccl_put_views", c10d::nccl_extension::nccl_put_views);
+  m.impl("nccl_get_views", c10d::nccl_extension::nccl_get_views);
   // APIs that accept a signal pad from user
   // TODO: rename with more descriptive name
   m.impl("nccl_wait_for_signal", c10d::nccl_extension::nccl_wait_for_signal);
