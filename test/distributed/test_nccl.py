@@ -1029,6 +1029,58 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_symmetric_memory_device_API
     @skip_if_lt_x_gpu(2)
+    def test_nccl_batched_paired_views(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        ops = torch.ops.symm_mem
+        buffers = [
+            symm_mem.empty((12 + slot, 16), dtype=torch.int32, device=self.device)
+            for slot in range(5)
+        ]
+        handles = [symm_mem.rendezvous(buf, group) for buf in buffers]
+        self.assertTrue(all(handle is not None for handle in handles))
+        remotes = [buf[1:11:2, 1:13:3].T for buf in buffers]
+        payloads = [
+            torch.arange(20, device=self.device, dtype=torch.int32).reshape(4, 5)
+            + slot * 20
+            for slot in range(5)
+        ]
+        for buf in buffers:
+            buf.fill_(-1)
+        c10d.barrier()
+        if self.rank == 1:
+            with self.assertRaisesRegex(RuntimeError, "distinct allocations"):
+                ops.nccl_put_views(payloads, [*remotes[:4], remotes[0]], [0] * 5, group)
+        c10d.barrier()
+        if self.rank == 0:
+            for buf in buffers:
+                self.assertEqual(buf, torch.full_like(buf, -1))
+        c10d.barrier()
+        if self.rank == 1:
+            ops.nccl_put_views(payloads, remotes, [0] * 5, group)
+        c10d.barrier()
+        if self.rank == 0:
+            for buf, payload in zip(buffers, payloads):
+                expected = torch.full_like(buf, -1)
+                expected[1:11:2, 1:13:3].T.copy_(payload)
+                self.assertEqual(buf, expected)
+        c10d.barrier()
+        if self.rank == 1:
+            targets = [torch.full((8, 12), -2, dtype=torch.int32, device=self.device)
+                       for _ in buffers]
+            views = [target[::2, 1:11:2] for target in targets]
+            ops.nccl_get_views(views, remotes, [0] * 5, group)
+            for target, payload in zip(targets, payloads):
+                expected = torch.full_like(target, -2)
+                expected[::2, 1:11:2].copy_(payload)
+                self.assertEqual(target, expected)
+        c10d.barrier()
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_symmetric_memory_device_API
+    @skip_if_lt_x_gpu(2)
     def test_nccl_batched_strided_rma(self):
         symm_mem.set_backend("NCCL")
         torch.cuda.set_device(self.rank)
