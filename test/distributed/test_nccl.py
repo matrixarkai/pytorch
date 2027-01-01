@@ -1127,6 +1127,56 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_symmetric_memory_device_API
     @skip_if_lt_x_gpu(2)
+    def test_nccl_reusable_exchange_plan(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        buffer = symm_mem.empty((24,), dtype=torch.int32, device=self.device)
+        handle = symm_mem.rendezvous(buffer, group)
+        self.assertIsNotNone(handle)
+        local = torch.full_like(buffer, -1)
+        stream = torch.cuda.Stream(device=self.device)
+        with torch.cuda.stream(stream):
+            plan = torch.classes.c10d.NcclExchangePlan(
+                [local[:6], local[12:18]], [buffer[:6], buffer[12:18]],
+                [0, 0] if self.rank == 1 else [1, 1], [0, 1], group,
+            )
+            self.assertEqual(plan.launch_count(), 1)
+        with self.assertRaisesRegex(RuntimeError, "preparation stream"):
+            plan.run()
+
+        for step in range(3):
+            buffer.fill_(100 + self.rank + step)
+            local[:6].fill_(10 + self.rank + step)
+            c10d.barrier()
+            if self.rank == 1:
+                with torch.cuda.stream(stream):
+                    plan.run()
+                    plan.wait()
+                self.assertEqual(
+                    local[12:18], torch.full_like(local[12:18], 100 + step)
+                )
+            c10d.barrier()
+            if self.rank == 0:
+                self.assertEqual(
+                    buffer[:6], torch.full_like(buffer[:6], 11 + step)
+                )
+                self.assertEqual(
+                    buffer[6:], torch.full_like(buffer[6:], 100 + step)
+                )
+            c10d.barrier()
+
+        with torch.cuda.stream(stream):
+            with self.assertRaisesRegex(RuntimeError, "overlapping"):
+                torch.classes.c10d.NcclExchangePlan(
+                    [local[:6], local[12:18]], [buffer[:6], buffer[:6]],
+                    [1 - self.rank, 1 - self.rank], [0, 1], group,
+                )
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_symmetric_memory_device_API
+    @skip_if_lt_x_gpu(2)
     def test_nccl_batched_strided_rma(self):
         symm_mem.set_backend("NCCL")
         torch.cuda.set_device(self.rank)
