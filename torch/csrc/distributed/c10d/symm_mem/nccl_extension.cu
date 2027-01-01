@@ -1,11 +1,14 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAEvent.h>
+#include <torch/custom_class.h>
 #include <c10/util/IntegerDivider.h>
 #include <c10/util/SmallVector.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
@@ -607,7 +610,17 @@ void check_rma_accesses(c10::SmallVectorImpl<RmaAccess>& accesses) {
   }
 }
 
-void launch_rma_copy_views(
+struct PairedLaunch {
+  RmaPairedBatch batch;
+  unsigned int blocks = 0;
+};
+
+struct PreparedPairedBatch {
+  std::vector<PairedLaunch> launches;
+  std::vector<c10::intrusive_ptr<SymmetricMemory>> memories;
+};
+
+PreparedPairedBatch prepare_rma_copy_views(
     at::TensorList locals, at::TensorList remotes, at::IntArrayRef peers,
     const std::string& group, std::optional<bool> uniform_get,
     at::IntArrayRef directions = {}) {
@@ -646,19 +659,151 @@ void launch_rma_copy_views(
     prepared.push_back(std::move(entry));
   }
   check_rma_accesses(accesses);
-  const auto stream = at::cuda::getCurrentCUDAStream();
+  PreparedPairedBatch result;
+  result.memories.reserve(prepared.size());
   for (size_t first = 0; first < prepared.size(); first += kPairedBatchCapacity) {
-    RmaPairedBatch batch;
-    unsigned int blocks = 0;
+    PairedLaunch launch;
     const auto count = std::min(kPairedBatchCapacity, prepared.size() - first);
     for (const auto i : c10::irange(count)) {
-      batch.copies[i] = prepared[first + i].copy;
-      blocks += batch.copies[i].blocks;
+      auto& entry = prepared[first + i];
+      launch.batch.copies[i] = entry.copy;
+      launch.blocks += entry.copy.blocks;
+      result.memories.push_back(std::move(entry.memory));
     }
-    lsa_rma_copy_views_kernel<<<blocks, THREADS_PER_BLOCK, 0, stream>>>(batch);
+    result.launches.push_back(std::move(launch));
+  }
+  return result;
+}
+
+void submit_rma_copy_views(
+    at::ArrayRef<PairedLaunch> launches, c10::cuda::CUDAStream stream) {
+  for (const auto& launch : launches) {
+    lsa_rma_copy_views_kernel
+        <<<launch.blocks, THREADS_PER_BLOCK, 0, stream>>>(launch.batch);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
+
+void launch_rma_copy_views(
+    at::TensorList locals, at::TensorList remotes, at::IntArrayRef peers,
+    const std::string& group, std::optional<bool> uniform_get,
+    at::IntArrayRef directions = {}) {
+  const auto prepared =
+      prepare_rma_copy_views(locals, remotes, peers, group, uniform_get, directions);
+  c10::cuda::CUDAGuard guard(locals.front().device());
+  submit_rma_copy_views(prepared.launches, at::cuda::getCurrentCUDAStream());
+}
+
+// Hold the storage even if the caller drops or rebinds the original Tensor.
+// Reallocation of a bound storage invalidates its cached device address.
+struct RmaStorageBinding {
+  c10::Storage storage;
+  const void* base;
+  size_t bytes;
+
+  explicit RmaStorageBinding(const at::Tensor& tensor)
+      : storage(tensor.storage()), base(storage.data()), bytes(storage.nbytes()) {}
+
+  void check() const {
+    TORCH_CHECK(storage.data() == base && storage.nbytes() >= bytes,
+                "NCCL exchange plan storage changed after preparation");
+  }
+};
+
+c10::cuda::CUDAStream rma_plan_stream(at::TensorList locals) {
+  TORCH_CHECK(!locals.empty() && locals.front().is_cuda(),
+              "NCCL exchange plan requires a nonempty list of CUDA views");
+  return c10::cuda::getCurrentCUDAStream(locals.front().get_device());
+}
+
+void check_rma_plan_capture(c10::cuda::CUDAStream stream) {
+  cudaStreamCaptureStatus status;
+  C10_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+  TORCH_CHECK(status == cudaStreamCaptureStatusNone,
+              "NCCL exchange plans do not support CUDA graph capture");
+}
+
+// The plan is stream-bound. One completion event covers all previous
+// submissions on that stream, and the owning storage remains alive until then.
+class NcclExchangePlan : public torch::CustomClassHolder {
+ public:
+  NcclExchangePlan(
+      std::vector<at::Tensor> locals, std::vector<at::Tensor> remotes,
+      std::vector<int64_t> peers, std::vector<int64_t> directions,
+      std::string group)
+      : stream_(rma_plan_stream(locals)) {
+    c10::cuda::CUDAGuard guard(stream_.device());
+    check_rma_plan_capture(stream_);
+    prepared_ = prepare_rma_copy_views(
+        locals, remotes, peers, group, std::nullopt, directions);
+    bindings_.reserve(locals.size() + remotes.size());
+    for (const auto i : c10::irange(locals.size())) {
+      if (locals[i].numel() != 0) {
+        bindings_.emplace_back(locals[i]);
+        bindings_.emplace_back(remotes[i]);
+      }
+    }
+  }
+
+  ~NcclExchangePlan() override {
+    if (pending_) {
+      C10_CUDA_CHECK_WARN(cudaEventSynchronize(done_.event()));
+    }
+  }
+
+  void run() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    c10::cuda::CUDAGuard guard(stream_.device());
+    TORCH_CHECK(c10::cuda::getCurrentCUDAStream() == stream_,
+                "NCCL exchange plan must run on its preparation stream");
+    check_rma_plan_capture(stream_);
+    for (const auto& binding : bindings_) {
+      binding.check();
+    }
+    if (prepared_.launches.empty()) {
+      return;
+    }
+    try {
+      submit_rma_copy_views(prepared_.launches, stream_);
+      done_.record(stream_);
+      pending_ = true;
+    } catch (...) {
+      // Even a failed submission may have queued earlier launch groups.
+      C10_CUDA_CHECK_WARN(cudaStreamSynchronize(stream_));
+      pending_ = false;
+      throw;
+    }
+  }
+
+  void wait() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pending_) {
+      done_.synchronize();
+      pending_ = false;
+    }
+  }
+
+  int64_t launch_count() const {
+    return prepared_.launches.size();
+  }
+
+ private:
+  c10::cuda::CUDAStream stream_;
+  PreparedPairedBatch prepared_;
+  std::vector<RmaStorageBinding> bindings_;
+  c10::cuda::CUDAEvent done_;
+  std::mutex mutex_;
+  bool pending_ = false;
+};
+
+static auto nccl_exchange_plan_class =
+    torch::class_<NcclExchangePlan>("c10d", "NcclExchangePlan")
+        .def(torch::init<std::vector<at::Tensor>, std::vector<at::Tensor>,
+                         std::vector<int64_t>, std::vector<int64_t>,
+                         std::string>())
+        .def("run", &NcclExchangePlan::run)
+        .def("wait", &NcclExchangePlan::wait)
+        .def("launch_count", &NcclExchangePlan::launch_count);
 
 template <bool Get, bool Signal>
 void launch_rma_view(
