@@ -1177,6 +1177,38 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @requires_symmetric_memory_device_API
     @skip_if_lt_x_gpu(2)
+    def test_nccl_exchange_plan_stream_handoff(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        remote = symm_mem.empty((16,), dtype=torch.int32, device=self.device)
+        handle = symm_mem.rendezvous(remote, group)
+        self.assertIsNotNone(handle)
+        local = torch.zeros_like(remote)
+        remote.fill_(self.rank)
+        c10d.barrier()
+        if self.rank == 1:
+            first = torch.cuda.Stream(device=self.device)
+            second = torch.cuda.Stream(device=self.device)
+            first.wait_stream(torch.cuda.current_stream())
+            second.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(first):
+                plan = torch.classes.c10d.NcclExchangePlan(
+                    [local], [remote], [0], [1], group
+                )
+                plan.run()
+            with torch.cuda.stream(second):
+                plan.run_on_current_stream()
+            with torch.cuda.stream(first):
+                plan.run()
+            plan.wait()
+            self.assertEqual(local, torch.zeros_like(local))
+        c10d.barrier()
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_symmetric_memory_device_API
+    @skip_if_lt_x_gpu(2)
     def test_nccl_batched_strided_rma(self):
         symm_mem.set_backend("NCCL")
         torch.cuda.set_device(self.rank)
