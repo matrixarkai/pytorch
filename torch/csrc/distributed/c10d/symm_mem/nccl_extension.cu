@@ -723,7 +723,7 @@ void check_rma_plan_capture(c10::cuda::CUDAStream stream) {
               "NCCL exchange plans do not support CUDA graph capture");
 }
 
-// The plan is stream-bound. One completion event covers all previous
+// One completion event orders all previous
 // submissions on that stream, and the owning storage remains alive until then.
 class NcclExchangePlan : public torch::CustomClassHolder {
  public:
@@ -746,41 +746,29 @@ class NcclExchangePlan : public torch::CustomClassHolder {
   }
 
   ~NcclExchangePlan() override {
-    if (pending_) {
-      C10_CUDA_CHECK_WARN(cudaEventSynchronize(done_.event()));
+    try {
+      wait_locked();
+    } catch (const c10::Error& error) {
+      TORCH_WARN("Failed to drain NCCL exchange plan: ", error.what());
     }
   }
 
   void run() {
-    std::lock_guard<std::mutex> lock(mutex_);
     c10::cuda::CUDAGuard guard(stream_.device());
-    TORCH_CHECK(c10::cuda::getCurrentCUDAStream() == stream_,
+    const auto current = c10::cuda::getCurrentCUDAStream();
+    TORCH_CHECK(current == stream_,
                 "NCCL exchange plan must run on its preparation stream");
-    check_rma_plan_capture(stream_);
-    for (const auto& binding : bindings_) {
-      binding.check();
-    }
-    if (prepared_.launches.empty()) {
-      return;
-    }
-    try {
-      submit_rma_copy_views(prepared_.launches, stream_);
-      done_.record(stream_);
-      pending_ = true;
-    } catch (...) {
-      // Even a failed submission may have queued earlier launch groups.
-      C10_CUDA_CHECK_WARN(cudaStreamSynchronize(stream_));
-      pending_ = false;
-      throw;
-    }
+    run_on_stream(current);
+  }
+
+  void run_on_current_stream() {
+    c10::cuda::CUDAGuard guard(stream_.device());
+    run_on_stream(c10::cuda::getCurrentCUDAStream());
   }
 
   void wait() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (pending_) {
-      done_.synchronize();
-      pending_ = false;
-    }
+    wait_locked();
   }
 
   int64_t launch_count() const {
@@ -788,12 +776,66 @@ class NcclExchangePlan : public torch::CustomClassHolder {
   }
 
  private:
+  void wait_locked() {
+    if (!pending_stream_) {
+      return;
+    }
+    if (event_recorded_) {
+      done_.synchronize();
+    } else {
+      c10::cuda::CUDAGuard guard(stream_.device());
+      C10_CUDA_CHECK(cudaStreamSynchronize(*pending_stream_));
+    }
+    pending_stream_.reset();
+  }
+
+  void run_on_stream(c10::cuda::CUDAStream current) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_rma_plan_capture(current);
+    for (const auto& binding : bindings_) {
+      binding.check();
+    }
+    if (prepared_.launches.empty()) {
+      return;
+    }
+
+    if (pending_stream_) {
+      if (!event_recorded_) {
+        // A previous event-record failure left only the stream as a fence.
+        wait_locked();
+      } else if (*pending_stream_ != current) {
+        // StreamWaitEvent captures the event's latest record at enqueue time.
+        // Re-recording after this submission does not change that dependency.
+        done_.block(current);
+      }
+    }
+
+    pending_stream_ = current;
+    event_recorded_ = false;
+    try {
+      submit_rma_copy_views(prepared_.launches, current);
+      done_.record(current);
+      event_recorded_ = true;
+    } catch (...) {
+      // Earlier groups may have launched before the failure. Preserve the
+      // pending stream if draining it fails, so resources stay bound.
+      const auto drain = cudaStreamSynchronize(current);
+      if (drain == cudaSuccess) {
+        pending_stream_.reset();
+      } else {
+        C10_CUDA_CHECK_WARN(drain);
+      }
+      throw;
+    }
+  }
+
   c10::cuda::CUDAStream stream_;
   PreparedPairedBatch prepared_;
   std::vector<RmaStorageBinding> bindings_;
   c10::cuda::CUDAEvent done_;
   std::mutex mutex_;
-  bool pending_ = false;
+  std::optional<c10::cuda::CUDAStream> pending_stream_;
+  bool event_recorded_ = false;
 };
 
 static auto nccl_exchange_plan_class =
@@ -802,6 +844,7 @@ static auto nccl_exchange_plan_class =
                          std::vector<int64_t>, std::vector<int64_t>,
                          std::string>())
         .def("run", &NcclExchangePlan::run)
+        .def("run_on_current_stream", &NcclExchangePlan::run_on_current_stream)
         .def("wait", &NcclExchangePlan::wait)
         .def("launch_count", &NcclExchangePlan::launch_count);
 
