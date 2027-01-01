@@ -1051,7 +1051,7 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
             buf.fill_(-1)
         c10d.barrier()
         if self.rank == 1:
-            with self.assertRaisesRegex(RuntimeError, "distinct allocations"):
+            with self.assertRaisesRegex(RuntimeError, "overlapping writes"):
                 ops.nccl_put_views(payloads, [*remotes[:4], remotes[0]], [0] * 5, group)
         c10d.barrier()
         if self.rank == 0:
@@ -1076,6 +1076,52 @@ class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
                 expected = torch.full_like(target, -2)
                 expected[::2, 1:11:2].copy_(payload)
                 self.assertEqual(target, expected)
+        c10d.barrier()
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    @requires_symmetric_memory_device_API
+    @skip_if_lt_x_gpu(2)
+    def test_nccl_duplex_exchange_views(self):
+        symm_mem.set_backend("NCCL")
+        torch.cuda.set_device(self.rank)
+        c10d.all_reduce(torch.ones(1, device=self.device))
+        group = c10d.group.WORLD.group_name
+        ops = torch.ops.symm_mem
+        remote = symm_mem.empty((16,), dtype=torch.int32, device=self.device)
+        handle = symm_mem.rendezvous(remote, group)
+        self.assertIsNotNone(handle)
+        remote.fill_(self.rank)
+        mailbox = torch.full_like(remote, -1)
+        mailbox[:4].fill_(7)
+        c10d.barrier()
+        if self.rank == 1:
+            for invalid_views, directions, diagnostic in (
+                ([remote[:4], remote[:4]], [0, 1], "overlapping read and write"),
+                ([remote[:4], remote[8:12]], [0, 3], "direction must be"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, diagnostic):
+                    ops.nccl_exchange_views(
+                        [mailbox[:4], mailbox[8:12]], invalid_views,
+                        [0, 0], directions, group,
+                    )
+        c10d.barrier()
+        if self.rank == 0:
+            self.assertEqual(remote, torch.zeros_like(remote))
+        c10d.barrier()
+        if self.rank == 1:
+            ops.nccl_exchange_views(
+                [mailbox[:4], mailbox[8:12]], [remote[:4], remote[8:12]],
+                [0, 0], [0, 1], group,
+            )
+            expected = torch.full_like(mailbox, -1)
+            expected[:4].fill_(7)
+            expected[8:12].zero_()
+            self.assertEqual(mailbox, expected)
+        c10d.barrier()
+        if self.rank == 0:
+            expected = torch.zeros_like(remote)
+            expected[:4].fill_(7)
+            self.assertEqual(remote, expected)
         c10d.barrier()
 
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
